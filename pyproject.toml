@@ -11,7 +11,7 @@ dependencies = [
     "pydantic-settings>=2.7.0",
     "pyyaml>=6.0.2",
     "qdrant-client>=1.13.0",
-    "openai>=1.60.0",
+    "openai==2.52.0",
     "cohere>=5.13.0",
     # Official SDK high-level API is FastMCP under mcp.server.fastmcp.
     # Cap <2 so Docker/pip cannot silent-upgrade to a major that dropped FastMCP.
