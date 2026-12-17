@@ -1,0 +1,10 @@
+# Optional override. The host broker owns Docker; the app only gets its narrow socket.
+services:
+  app:
+    environment:
+      SINKDUCE_ANALYSIS_SOCKET: /run/sinkduce-analysis/runner.sock
+    volumes:
+      - type: bind
+        source: ${SINKDUCE_ANALYSIS_SOCKET_DIR:?Set the directory that contains runner.sock}
+        target: /run/sinkduce-analysis
+        read_only: true

@@ -1,0 +1,6 @@
+FROM docker:29.0.0-cli AS docker_cli
+FROM python:3.11.14-slim
+WORKDIR /broker
+COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
+COPY src/analysis_workspace/__init__.py src/analysis_workspace/protocol.py src/analysis_workspace/runner.py ./src/analysis_workspace/
+ENTRYPOINT ["python", "-m", "src.analysis_workspace.runner"]

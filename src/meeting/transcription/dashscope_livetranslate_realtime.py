@@ -1,9 +1,8 @@
 """DashScope LiveTranslate realtime adapter — bilingual live captions.
 
-Wraps ``qwen3.5-livetranslate-flash-realtime`` (successor of the legacy
-Gummy realtime model) behind the meeting module's
+Wraps Qwen LiveTranslate behind the meeting module's
 ``RealtimeTranscriptionProvider`` ABC. One audio stream in, two linked
-outputs: the source transcript (via the in-session ASR channel) and the
+outputs: the source transcript (native in 3.8, separate ASR in 3.5) and the
 simultaneous translation, paired per VAD turn by
 ``livetranslate_events.LiveTranslateEventReducer``.
 
@@ -13,7 +12,7 @@ swaps the active realtime provider for this one). It can also be set as
 the active realtime provider directly in Settings.
 
 Notes:
-  - No speaker diarization (the model does not return speaker ids).
+  - 3.8 supplies speaker ids on speech start.
   - No hot-word tables: LiveTranslate takes source→translation term
     mappings instead (``corpus.phrases``), which the hot-word system
     does not model; ``supports_hot_words`` stays False.
@@ -25,7 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
+import threading
 from typing import Any, Callable
 
 from src.config import TranscriptionProviderConfig
@@ -35,7 +36,6 @@ from src.meeting.transcription.livetranslate_events import LiveTranslateEventRed
 from src.meeting.transcription.registry import realtime_transcription_registry
 
 try:
-    import dashscope
     from dashscope.audio.qwen_omni import (
         MultiModality,
         OmniRealtimeCallback,  # noqa: F401  (duck-typed in _ReducerCallback)
@@ -49,10 +49,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-MODEL_QWEN_LIVE_TRANSLATE = "qwen3.5-livetranslate-flash-realtime"
+MODEL_QWEN_LIVE_TRANSLATE = "qwen3.8-livetranslate-flash-realtime"
+MODEL_QWEN_LIVE_TRANSLATE_V35 = "qwen3.5-livetranslate-flash-realtime"
 MODEL_QWEN_LIVE_TRANSLATE_V3 = "qwen3-livetranslate-flash-realtime"
 ALLOWED_LIVE_TRANSLATE_MODELS = (
     MODEL_QWEN_LIVE_TRANSLATE,
+    MODEL_QWEN_LIVE_TRANSLATE_V35,
     MODEL_QWEN_LIVE_TRANSLATE_V3,
 )
 _DEFAULT_LIVE_TRANSLATE_MODEL = MODEL_QWEN_LIVE_TRANSLATE
@@ -107,11 +109,22 @@ class _ReducerCallback:
     def __init__(self, reducer: LiveTranslateEventReducer, on_lost=None):
         self._reducer = reducer
         self._on_lost = on_lost
+        self._configured = threading.Event()
+        self._failure = None
+
+    def wait_configured(self) -> None:
+        if not self._configured.wait(8):
+            raise TimeoutError("LiveTranslate session configuration timed out")
+        if self._failure:
+            raise RuntimeError(f"LiveTranslate session failed ({self._failure})")
 
     def on_open(self) -> None:
         logger.debug("[LiveTranslate] WebSocket opened")
 
     def on_close(self, close_status_code=None, close_msg=None) -> None:
+        if not self._configured.is_set():
+            self._failure = "connection closed"
+            self._configured.set()
         # INFO+: server close reasons (e.g. InvalidParameter) are the primary
         # diagnosis signal — DEBUG hides them by default.
         if close_status_code not in (None, 1000) and self._on_lost is not None:
@@ -134,6 +147,22 @@ class _ReducerCallback:
             )
 
     def on_event(self, message: Any) -> None:
+        if isinstance(message, str):
+            try:
+                message = json.loads(message)
+            except ValueError:
+                return
+        if not isinstance(message, dict):
+            return
+        if message.get("type") == "session.updated":
+            self._configured.set()
+            return
+        if message.get("type") == "error":
+            self._failure = (message.get("error") or {}).get("code") or "upstream_error"
+            if self._configured.is_set() and self._on_lost:
+                self._on_lost("upstream_error")
+            self._configured.set()
+            return
         self._reducer.handle(message)
 
 
@@ -142,7 +171,7 @@ class _ReducerCallback:
     display_name="DashScope LiveTranslate (realtime translation)",
 )
 class DashScopeLiveTranslateRealtime(RealtimeTranscriptionProvider):
-    """Realtime speech translation via qwen3.5-livetranslate-flash-realtime."""
+    """Realtime speech translation via Qwen LiveTranslate."""
 
     supports_hot_words = False
     wants_silence_keepalive = True  # 云端 SDK 有 23s 静默超时，需喂静音
@@ -170,7 +199,11 @@ class DashScopeLiveTranslateRealtime(RealtimeTranscriptionProvider):
     SUPPORTED_MODELS = [
         {
             "value": MODEL_QWEN_LIVE_TRANSLATE,
-            "label": "qwen3.5-livetranslate-flash-realtime (recommended)",
+            "label": "qwen3.8-livetranslate-flash-realtime (recommended)",
+        },
+        {
+            "value": MODEL_QWEN_LIVE_TRANSLATE_V35,
+            "label": MODEL_QWEN_LIVE_TRANSLATE_V35,
         },
         {
             "value": MODEL_QWEN_LIVE_TRANSLATE_V3,
@@ -212,10 +245,6 @@ class DashScopeLiveTranslateRealtime(RealtimeTranscriptionProvider):
             translation_target: Target language code (default "en").
         """
         _require_dashscope()
-        if _HAS_DASHSCOPE:
-            # The conversation also receives the key directly; this keeps
-            # the module-level default consistent for other SDK calls.
-            dashscope.api_key = self._api_key
 
         # 记住参数：上游死亡后 _open_session() 原样重开
         self._on_segment = on_segment
@@ -227,23 +256,32 @@ class DashScopeLiveTranslateRealtime(RealtimeTranscriptionProvider):
         """建立（或重建）LiveTranslate 会话，沿用 start() 记下的参数。"""
         reducer = LiveTranslateEventReducer(self._on_segment)
         callback = _ReducerCallback(reducer, self._notify_lost)
-        self._conversation = OmniRealtimeConversation(
+        conv = OmniRealtimeConversation(
             model=self._model,
             callback=callback,
             url=self._url,
             api_key=self._api_key,
             workspace=self._workspace,
         )
-        await asyncio.to_thread(self._conversation.connect)
 
         from src.meeting.transcription.base import clip_language_hints
 
-        clipped = clip_language_hints(
+        native = self._model == MODEL_QWEN_LIVE_TRANSLATE
+        clipped = None if native else clip_language_hints(
             self._language_hints, self.max_language_hints(self._model)
         )
         target = (self._translation_target or "").strip() or _DEFAULT_TARGET_LANGUAGE
 
         def _configure() -> None:
+            if native:
+                # The SDK's legacy update_session adds ASR and voice options.
+                # 3.8 detects source language and speakers itself.
+                conv.send_raw(json.dumps({
+                    "type": "session.update",
+                    "session": {"output_modalities": ["text"], "translation": {"language": target}},
+                }))
+                callback.wait_configured()
+                return
             kwargs: dict[str, Any] = {
                 "output_modalities": [MultiModality.TEXT],
                 # See _default_voice_for: the server rejects voice=null on
@@ -255,9 +293,18 @@ class DashScopeLiveTranslateRealtime(RealtimeTranscriptionProvider):
             }
             if clipped:
                 kwargs["transcription_params"] = TranslationParams(language=clipped[0])
-            self._conversation.update_session(**kwargs)
+            conv.update_session(**kwargs)
 
-        await asyncio.to_thread(_configure)
+        try:
+            await asyncio.to_thread(conv.connect)
+            await asyncio.to_thread(_configure)
+        except BaseException:
+            try:
+                await asyncio.to_thread(conv.close)
+            except Exception:
+                logger.warning("[LiveTranslate] Could not close failed session")
+            raise
+        self._conversation = conv
         logger.info(
             "[LiveTranslate] session started: model=%s target=%s source_hint=%s workspace=%s",
             self._model, target, clipped, self._workspace or "default",
@@ -281,6 +328,11 @@ class DashScopeLiveTranslateRealtime(RealtimeTranscriptionProvider):
                 exc_info=True,
             )
         self._notify_lost("upstream_restart")
+        old, self._conversation = self._conversation, None
+        try:
+            await asyncio.to_thread(old.close)
+        except Exception:
+            logger.warning("[LiveTranslate] Could not close lost session")
         await self._open_session()
         # 重开后再失败：抛给路由（拆连接、让客户端重连）
         await asyncio.to_thread(self._conversation.append_audio, b64)

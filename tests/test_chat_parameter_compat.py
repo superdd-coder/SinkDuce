@@ -163,3 +163,33 @@ def test_force_answer_respects_provider_without_thinking_parameters():
     assert chat_agent._force_generate_answer(llm, messages) == "The display is upstairs."
     assert len(calls) == 2
     assert all("extra_body" not in call and "reasoning_effort" not in call for call in calls)
+
+
+def test_stream_retries_incomplete_tool_arguments_before_executing_any_tool(tmp_path, monkeypatch):
+    def interrupted():
+        call = SimpleNamespace(index=0, id="incomplete", function=SimpleNamespace(
+            name="generate_office_file", arguments='{"format":"xlsx","sheets":['))
+        yield SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=None, tool_calls=[call]), finish_reason=None)])
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+    llm, calls = _llm("tool-stream-interruption", interrupted(), iter([_chunk("Recovered.")]))
+    events = _stream_events(tmp_path, monkeypatch, llm)
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert [event["content"] for event in events if event["type"] == "token"] == ["Recovered."]
+    assert not any(event["type"] in {"error", "file_output"} for event in events)
+    assert events[-1]["type"] == "done"
+
+
+def test_stream_keeps_confirmed_result_when_only_http_trailer_is_missing(tmp_path, monkeypatch):
+    def interrupted():
+        yield _chunk("The response is complete.")
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+    llm, calls = _llm("missing-trailer", interrupted())
+    events = _stream_events(tmp_path, monkeypatch, llm)
+    assert len(calls) == 1
+    assert [event["content"] for event in events if event["type"] == "token"] == ["The response is complete."]
+    assert not any(event["type"] == "error" for event in events)
+    assert events[-1]["type"] == "done"

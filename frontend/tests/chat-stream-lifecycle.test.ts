@@ -295,6 +295,70 @@ test("a failing message cleanup cannot strand the global busy flag or controller
   assert.equal(count.signals[0].aborted, false, "the completed stream's controller must already be released")
 })
 
+test("a late history response cannot replace a live question and its tool steps", async () => {
+  let resolveHistory!: (response: Response) => void
+  globalThis.fetch = async () => new Promise<Response>(resolve => { resolveHistory = resolve })
+  const pending = store.getState().loadSessionMessages(ids[1])
+  await until(() => !!resolveHistory)
+  // The live session is already available locally when an older snapshot arrives.
+  store.setState({ sessionHydratedId: ids[1], sessionLoading: false, messages: settled })
+  const fixture = fixtureStream()
+  const count = installResponses([fixture])
+  const sending = chat.sendMessage("Check stock")
+  await until(() => count() === 1)
+  fixture.event("tool_call_start", { tool: "run_python_analysis" })
+  await until(() => !!store.getState().messages.at(-1)?.timeline?.length)
+  resolveHistory(new Response(JSON.stringify({ id: ids[1], messages: settled })))
+  await pending
+  const during = store.getState().messages
+  fixture.event("tool_result", { tool: "run_python_analysis", status: "done" })
+  fixture.event("token", { content: "Stock checked" })
+  fixture.event("done", {})
+  fixture.close()
+  await sending
+  assert.equal(during.at(-2)?.content, "Check stock")
+  assert.equal(during.at(-1)?.timeline?.[0].toolStatus, "running")
+  assert.deepEqual(store.getState().messages.map(m => m.content), [settled[0].content, "Check stock", "Stock checked"])
+})
+
+test("a tool step stays visible after switching away and back during execution", async () => {
+  const fixture = fixtureStream()
+  const count = installResponses([fixture])
+  module._setCachedMessages(ids[1], settled)
+  const sending = chat.sendMessage("Count stock")
+  await until(() => count() === 1)
+  await store.getState().loadSessionMessages(ids[1])
+  fixture.event("tool_call_start", { tool: "run_python_analysis" })
+  await until(() => module._getCachedMessages(ids[0])?.at(-1)?.timeline?.[0]?.toolStatus === "running")
+  await store.getState().loadSessionMessages(ids[0])
+  assert.equal(store.getState().messages.at(-2)?.content, "Count stock")
+  assert.equal(store.getState().messages.at(-1)?.timeline?.[0]?.toolStatus, "running")
+  await store.getState().loadSessionMessages(ids[1])
+  fixture.event("tool_result", { tool: "run_python_analysis", status: "done" })
+  fixture.event("token", { content: "Counted" })
+  fixture.event("done", {})
+  fixture.close()
+  await sending
+  assert.deepEqual(store.getState().messages.map(m => m.content), [settled[0].content])
+  await store.getState().loadSessionMessages(ids[0])
+  assert.deepEqual(store.getState().messages.map(m => m.content), ["Count stock", "Counted"])
+  assert.equal(store.getState().messages.at(-1)?.timeline?.[0]?.toolStatus, "done")
+})
+
+test("tool panel layout changes keep the latest turn in view until the user scrolls up", async () => {
+  const { followsLatest } = await server.ssrLoadModule("/src/lib/chat-scroll.ts")
+  const bottom = { scrollTop: 500, scrollHeight: 1100, clientHeight: 600 }
+  const expanded = { ...bottom, scrollHeight: 1480 }
+  assert.equal(followsLatest(true, bottom, expanded), true)
+  const collapsed = { ...bottom, scrollHeight: 980, scrollTop: 380 }
+  assert.equal(followsLatest(true, bottom, collapsed), true)
+  assert.equal(followsLatest(true, collapsed, expanded), true)
+  const reading = { ...expanded, scrollTop: 100 }
+  assert.equal(followsLatest(true, expanded, reading), false)
+  assert.equal(followsLatest(false, reading, { ...reading, scrollHeight: 1650 }), false)
+  assert.equal(followsLatest(false, reading, bottom), true)
+})
+
 test("EOF without done still retains buffered text and releases the composer", async () => {
   const fixture = fixtureStream()
   const count = installResponses([fixture])

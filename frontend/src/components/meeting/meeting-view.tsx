@@ -156,6 +156,7 @@ export function MeetingView({ active = true }: { active?: boolean }) {
   const [recordingMeetingId, setRecordingMeetingId] = useState<string | null>(null)
   /** Survives clearRecordingOwner until audioBlob upload finishes (may stop while viewing another meeting). */
   const captureOwnerRef = useRef<string | null>(null)
+  const translationSaveRef = useRef<Promise<void> | undefined>(undefined)
   const startingCaptureRef = useRef(false)
   const levelsRef = useRef<number[]>([])
   /** Serializes live PCM POSTs so disk order matches capture order. */
@@ -1092,8 +1093,12 @@ export function MeetingView({ active = true }: { active?: boolean }) {
       const file = new File([recorder.audioBlob], `recording.${ext}`, { type: blobType })
       const uploadTo = ownerId
       captureOwnerRef.current = null
+      const translationSave = translationSaveRef.current
+      translationSaveRef.current = undefined
       uploadMeetingAudio(uploadTo, file)
-        .then((m) => {
+        .then(async (m) => {
+          // Finish saving the bilingual draft before file transcription can replace it.
+          if (translationSave) await translationSave
           // Only replace detail panel if user is still viewing that meeting
           if (fetchMeetingIdRef.current === uploadTo || activeMeeting === uploadTo) {
             applyMeeting(m)
@@ -1252,7 +1257,7 @@ export function MeetingView({ active = true }: { active?: boolean }) {
     if (owner && hasFileProvider) {
       setPostLiveFileTxMeetingId(owner)
     }
-    transcription.stopTranscription()
+    translationSaveRef.current = transcription.stopTranscription()
     recorder.stopRecording()
     setRealtimeEnabled(hasRealtimeProvider)
     if (owner) {

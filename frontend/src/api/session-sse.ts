@@ -67,6 +67,7 @@ export type SessionMessagePayload = {
   attachment_ids?: string[]
   thinking?: boolean
   collections?: string[]
+  agent_id?: string
   provider_id?: string
   model?: string
   web_search_enabled?: boolean

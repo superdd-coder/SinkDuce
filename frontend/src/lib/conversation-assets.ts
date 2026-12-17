@@ -1,14 +1,17 @@
 import type { ChatAttachment } from "../api/chat-attachments.ts"
 import type { ChatAttachmentDraft } from "./chat-attachments.ts"
 import type { Evidence } from "./chat-citations.ts"
+import type { GeneratedFile } from "./generated-files.ts"
 import type { ReportReference } from "./chat-reports.ts"
 import { sourceEvidence } from './source-evidence.ts'
 
 export interface AssetMessage {
+  isStreaming?: boolean
   attachments?: ChatAttachment[]
   citations?: Evidence[]
   sources?: { text: string; metadata?: Record<string, unknown> }[]
   reportChanges?: ReportReference[]
+  fileChanges?: GeneratedFile[]
 }
 export interface UploadedAsset {
   id: string
@@ -37,7 +40,7 @@ export function conversationSources(sessionId: string, messages: readonly AssetM
   const uploads = new Map<string, UploadedAsset>()
   const retrieved = new Map<string, RetrievedAsset>()
   const addFile = (file: ChatAttachment) => {
-    if (file.session_id !== sessionId) return
+    if (file.session_id !== sessionId || file.generated) return
     uploads.set(file.id, { id: file.id, filename: file.filename, status: file.status, attachment: file })
   }
   for (const message of messages) for (const file of message.attachments || []) addFile(file)

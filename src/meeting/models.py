@@ -149,6 +149,7 @@ class Meeting(BaseModel):
     transcript_embedding: EmbeddingBinding | None = None
     transcript_index_collection: str = ""
     transcript_retry_after: float = 0
+    transcript_index_failures: int = 0
     #: 创建者（actor id）。**创建者例外**（member 可操作自己建的会议）靠它判定——
     #: 见 `src/identity/policy.py` 的 `_check_domain`。缺省 None：存量会议没有，
     #: 那条例外对它们不生效（保守，避免把老数据当成"人人所有"）。

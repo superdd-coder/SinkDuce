@@ -1,0 +1,36 @@
+# Optional Docker Desktop override. The broker and app share only the narrow IPC volume.
+services:
+  app:
+    environment:
+      SINKDUCE_ANALYSIS_SOCKET: /run/sinkduce-analysis/runner.sock
+    volumes:
+      - analysis_ipc:/run/sinkduce-analysis:ro
+  analysis-broker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.analysis-broker
+    command:
+      - --socket
+      - /run/sinkduce-analysis/runner.sock
+      - --image
+      - "${SINKDUCE_ANALYSIS_IMAGE:-sinkduce-analysis:local}"
+      - --concurrent
+      - "${SINKDUCE_ANALYSIS_CONCURRENT:-0}"
+      - --idle
+      - "${SINKDUCE_ANALYSIS_IDLE:-600}"
+      - --lifetime
+      - "${SINKDUCE_ANALYSIS_LIFETIME:-3600}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 100
+    mem_limit: 256m
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - analysis_ipc:/run/sinkduce-analysis
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+volumes:
+  analysis_ipc:

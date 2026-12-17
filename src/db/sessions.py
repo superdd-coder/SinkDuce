@@ -92,6 +92,16 @@ class SessionStore:
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS analysis_states (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                updated INTEGER NOT NULL,
+                access TEXT NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY(session_id, actor, scope)
+            );
+
             CREATE TABLE IF NOT EXISTS qa_source_snapshots (
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 id TEXT NOT NULL,
@@ -288,6 +298,27 @@ class SessionStore:
         if deleted:
             logger.info("Deleted session %s", session_id)
         return deleted
+
+    def reap_analysis_states(self):
+        with self._lock, self._get_conn() as conn:
+            conn.execute("DELETE FROM analysis_states WHERE updated <= unixepoch() - 86400")
+
+    def analysis_state(self, sid, actor, scope):
+        with self._lock:
+            row = self._get_conn().execute(
+                "SELECT access, data FROM analysis_states WHERE session_id=? AND actor=? AND scope=? "
+                "AND updated > unixepoch() - 86400", (sid, actor, scope),
+            ).fetchone()
+        return (json.loads(row["access"]), row["data"]) if row else None
+
+    def save_analysis_state(self, sid, actor, scope, access, data):
+        with self._lock, self._get_conn() as conn:
+            conn.execute("DELETE FROM analysis_states WHERE session_id=? AND actor=? AND scope=?", (sid, actor, scope))
+            if data != b"{}":
+                conn.execute("INSERT INTO analysis_states VALUES(?,?,?,unixepoch(),?,?)",
+                             (sid, actor, scope, json.dumps(access), data))
+                conn.execute("DELETE FROM analysis_states WHERE rowid IN (SELECT rowid FROM analysis_states "
+                             "ORDER BY updated DESC, rowid DESC LIMIT -1 OFFSET 64)")
 
     def save_qa_snapshot(self, session_id: str, snapshot_id: str, snapshot: dict) -> None:
         with self._lock, self._get_conn() as conn:

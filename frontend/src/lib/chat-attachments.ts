@@ -32,9 +32,9 @@ export function settleAttachmentUpload(drafts: ChatAttachmentDraft[], key: strin
 
 export function mergeAttachmentDrafts(local: ChatAttachmentDraft[], rows: ChatAttachment[], consumed: string[]): ChatAttachmentDraft[] {
   const ignored = new Set(consumed)
-  for (const a of rows) if (a.bound) ignored.add(a.id)
-  const incoming = rows.filter((a) => !a.bound && !ignored.has(a.id))
-  const result = local.filter((d) => !d.attachment || !ignored.has(d.attachment.id))
+  for (const a of rows) if (a.bound || a.generated) ignored.add(a.id)
+  const incoming = rows.filter((a) => !ignored.has(a.id))
+  const result = local.filter((d) => !d.attachment || (!d.attachment.generated && !ignored.has(d.attachment.id)))
   for (const a of incoming) {
     const i = result.findIndex((d) => d.attachment?.id === a.id)
     const draft: ChatAttachmentDraft = { ...(i >= 0 ? result[i] : {}), key: i >= 0 ? result[i].key : a.id,

@@ -1,3 +1,7 @@
+import { DEFAULT_LIVE_TRANSLATE_MODEL, LIVE_TRANSLATE_MODELS } from "./live-translate-models"
+import { DashScopeModelSelect } from "./dashscope-model-select"
+import { dashScopeASR } from "./dashscope-asr"
+import { GlobalAgentToolsSettings } from "./global-agent-tools-settings"
 import { HelpHint } from "@/components/shared/help-hint"
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { Button } from "@/components/ui/button"
@@ -248,6 +252,7 @@ function SimpleProviderCard<T extends { id: string; name: string; provider: stri
 // ── Generic provider dialog for embedding/rerank ──
 
 interface FieldDef {
+  dashscopeMode?: keyof typeof dashScopeASR
   key: string
   label: string
   type?: string
@@ -290,37 +295,37 @@ function SimpleProviderDialog<T extends { id: string }>({
   // Resolve fields dynamically if getTransFields is provided
   const resolvedFields = getTransFields ? getTransFields(form) : fields
 
-  // Keep form in sync when resolved fields change (e.g. adapter switch)
   useEffect(() => {
-    if (!getTransFields) return
-    setForm((prev) => {
-      const next = { ...prev }
-      for (const f of resolvedFields) {
-        if (next[f.key] === undefined) next[f.key] = String(defaults[f.key] ?? "")
+    if (!open) return
+    const source = provider as Record<string, unknown> | null
+    const adapter = String(source?.adapter ?? defaults.adapter ?? "")
+    const initialFields = getTransFields ? getTransFields({ adapter }) : fields
+    const init: Record<string, string> = {}
+    init[checkboxField] = String(source?.[checkboxField] ?? defaults[checkboxField] ?? false)
+    init.keep_dialect = String(source?.keep_dialect ?? false)
+    for (const f of initialFields) {
+      init[f.key] = String(source?.[f.key] ?? defaults[f.key] ?? "")
+      if (f.dashscopeMode && !init[f.key]) {
+        const models = dashScopeASR[f.dashscopeMode]
+        init[f.key] = provider ? models.fallback : models.recommended
       }
-      return next
-    })
-  }, [JSON.stringify(resolvedFields.map((f) => f.key))])
-
-  useEffect(() => {
-    if (provider) {
-      const init: Record<string, string> = {}
-      for (const f of resolvedFields) {
-        init[f.key] = String((provider as Record<string, unknown>)[f.key] ?? defaults[f.key] ?? "")
-      }
-      setForm(init)
-    } else {
-      const init: Record<string, string> = {}
-      for (const f of resolvedFields) {
-        init[f.key] = String(defaults[f.key] ?? "")
-      }
-      setForm(init)
     }
+    setForm(init)
     setShowApiKey(false)
     setAvailableModels([])
   }, [provider, open])
 
-  const set = (key: string, value: string) => setForm((prev) => ({ ...prev, [key]: value }))
+  const set = (key: string, value: string) => setForm(prev => {
+    if (key === "adapter" && getTransFields && prev.adapter !== value) {
+      // No cross-provider credentials or stale model IDs on adapter changes.
+      const next: Record<string, string> = { name: prev.name, adapter: value, [checkboxField]: prev[checkboxField] }
+      for (const f of getTransFields(next)) {
+        next[f.key] ??= f.dashscopeMode ? dashScopeASR[f.dashscopeMode].recommended : String(defaults[f.key] ?? "")
+      }
+      return next
+    }
+    return { ...prev, [key]: value }
+  })
   const openAIEmbedding = modelFetchSection === "embedding" && form.provider === "openai"
   const modelBaseUrl = form.base_url?.trim() || (openAIEmbedding ? OPENAI_EMBEDDING_BASE_URL : "")
 
@@ -361,6 +366,7 @@ function SimpleProviderDialog<T extends { id: string }>({
       const data: Record<string, unknown> = {}
       for (const f of resolvedFields) {
         const v = form[f.key]
+        if (f.dashscopeMode) data.keep_dialect = form.keep_dialect === "true"
         if (f.type === "number") data[f.key] = parseInt(v) || 0
         else data[f.key] = v
       }
@@ -403,7 +409,11 @@ function SimpleProviderDialog<T extends { id: string }>({
                 {resolvedFields.map((f) => (
                   <div key={f.key} className="pm-settings-dlg-field">
                     <FieldLabel>{f.label}</FieldLabel>
-                    {f.key === "model" && modelFetchSection && !f.options?.length ? (
+                    {f.dashscopeMode ? (
+                      open && <DashScopeModelSelect mode={f.dashscopeMode} value={form.model || ""}
+                        keepDialect={form.keep_dialect === "true"} onDialectChange={v => set("keep_dialect", String(v))}
+                        providerId={provider?.id} apiKey={form.api_key || ""} onChange={v => set("model", v)} />
+                    ) : f.key === "model" && modelFetchSection && !f.options?.length ? (
                       <>
                         <div className="flex gap-2">
                           <Combobox
@@ -1163,10 +1173,7 @@ const [openrouterDialogOpen, setOpenrouterDialogOpen] = useState(false)
         {
           key: "model",
           label: t("library.model"),
-          options: [
-            { value: "fun-asr", label: "fun-asr (FunASR cloud)" },
-            { value: "qwen-audio-3.0-asr-flash-filetrans", label: "qwen-audio-3.0-asr-flash-filetrans" },
-          ],
+          dashscopeMode: "file",
         },
         { key: "api_key", label: t("settings.apiKey"), type: "password", placeholder: "sk-..." },
       ]
@@ -1200,10 +1207,7 @@ const [openrouterDialogOpen, setOpenrouterDialogOpen] = useState(false)
         {
           key: "model",
           label: t("library.model"),
-          options: [
-            { value: "fun-asr-realtime", label: "fun-asr-realtime (FunASR cloud)" },
-            { value: "qwen-audio-3.0-asr-flash-streaming", label: "qwen-audio-3.0-asr-flash-streaming" },
-          ],
+          dashscopeMode: "realtime",
         },
         { key: "api_key", label: t("settings.apiKey"), type: "password", placeholder: "sk-..." },
       ]
@@ -1214,10 +1218,7 @@ const [openrouterDialogOpen, setOpenrouterDialogOpen] = useState(false)
         {
           key: "model",
           label: t("library.model"),
-          options: [
-            { value: "qwen3.5-livetranslate-flash-realtime", label: "qwen3.5-livetranslate-flash-realtime (recommended)" },
-            { value: "qwen3-livetranslate-flash-realtime", label: "qwen3-livetranslate-flash-realtime (legacy)" },
-          ],
+          options: LIVE_TRANSLATE_MODELS,
         },
         { key: "api_key", label: t("settings.apiKey"), type: "password", placeholder: "sk-..." },
         { key: "workspace_id", label: t("settings.workspaceId"), placeholder: "llm-xxxxxxxx (optional)" },
@@ -1236,10 +1237,7 @@ const [openrouterDialogOpen, setOpenrouterDialogOpen] = useState(false)
     {
       key: "model",
       label: t("library.model"),
-      options: [
-        { value: "qwen3.5-livetranslate-flash-realtime", label: "qwen3.5-livetranslate-flash-realtime (recommended)" },
-        { value: "qwen3-livetranslate-flash-realtime", label: "qwen3-livetranslate-flash-realtime (legacy)" },
-      ],
+      options: LIVE_TRANSLATE_MODELS,
     },
     { key: "api_key", label: t("settings.apiKey"), type: "password", placeholder: "sk-..." },
     { key: "workspace_id", label: t("settings.workspaceId"), placeholder: "llm-xxxxxxxx (optional)" },
@@ -2026,6 +2024,8 @@ const [openrouterDialogOpen, setOpenrouterDialogOpen] = useState(false)
           </div>
         </div>
         </section>
+
+        <GlobalAgentToolsSettings />
 
         {/* MinerU */}
         <section className="pm-settings-section">
@@ -2899,7 +2899,7 @@ const [openrouterDialogOpen, setOpenrouterDialogOpen] = useState(false)
           title={t("settings.liveTranslation")}
           kicker={t("settings.liveTranslation")}
           fields={ltTransFields}
-          defaults={{ model: "qwen3.5-livetranslate-flash-realtime", is_active: "true" }}
+          defaults={{ model: DEFAULT_LIVE_TRANSLATE_MODEL, is_active: "true" }}
           onOpenChange={setLtDialogOpen}
           onSaved={() => {
             setLtDialogOpen(false)

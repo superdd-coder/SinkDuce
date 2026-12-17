@@ -16,7 +16,8 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from src.api.errors import ApiError
 
-from src.api.schemas import ConfigUpdateRequest
+from src.api.schemas import ConfigUpdateRequest, DashScopeModelsRequest
+from src.meeting.transcription import dashscope_models as asr_catalog
 from src.config import get_config, save_config, reload_config, LLMProviderConfig, EmbeddingBinding, EmbeddingConfig, EmbeddingProviderConfig, RerankProviderConfig, TranscriptionProviderConfig, LIVE_TRANSLATE_ADAPTER
 from src.services import async_refresh_llm_runtime, async_reload_services
 from src.providers.cache import get_or_create as cached_provider, invalidate as invalidate_provider
@@ -465,6 +466,13 @@ def _slot_ref_valid(ref: str | None, providers: list, kind: str) -> bool:
     return any(raw in (p.function_call_model_ids or []) for p in providers)
 
 
+@router.get("/config/agent-tools")
+def list_agent_tools():
+    from src.agent_workspace.service import tool_statuses
+
+    return tool_statuses()
+
+
 @router.put("/config")
 @_serialize_writes
 async def update_config(req: ConfigUpdateRequest):
@@ -472,6 +480,18 @@ async def update_config(req: ConfigUpdateRequest):
         _require_embedding_admin()
     reload_config()
     config = get_config()
+
+    if req.section == "agent_tools":
+        from src.agent_workspace.service import LOAD_SKILL, tool_catalog
+
+        disabled = req.data.get("disabled")
+        known = {*tool_catalog(), LOAD_SKILL}
+        if not isinstance(disabled, list) or any(not isinstance(item, str) or item not in known for item in disabled):
+            raise ApiError(400, "invalid_agent_tools", "Choose registered tools")
+        config.agent_disabled_tool_ids = sorted(set(disabled))
+        save_config(config)
+        reload_config()
+        return {"message": "Agent tools updated"}
 
     if req.section == "remote_mode":
         # 远程模式开关（顶层 bool 字段）。它不是嵌套模型 section：掉进下方
@@ -1247,6 +1267,74 @@ def _check_models_downloaded(adapter: str, model: str | None) -> bool:
     return True
 
 
+def _validate_asr_model(
+    mode: asr_catalog.Mode, provider: TranscriptionProviderConfig, update: dict | None = None,
+):
+    changes = update or {}
+    adapter = changes.get("adapter", provider.adapter)
+    if not isinstance(adapter, str):
+        raise HTTPException(422, "Invalid transcription adapter")
+    if adapter != provider.adapter and (
+        adapter in asr_catalog.ADAPTERS or provider.adapter in asr_catalog.ADAPTERS
+    ):
+        from src.secrets import skip_secret_write
+        if skip_secret_write("api_key", changes.get("api_key")):
+            raise HTTPException(422, "Enter a new API key when changing transcription providers")
+    if adapter not in asr_catalog.ADAPTERS:
+        return
+    if "keep_dialect" in changes and not isinstance(changes["keep_dialect"], bool):
+        raise HTTPException(422, "Invalid dialect setting")
+    model = changes.get("model", provider.model)
+    if model is not None and not isinstance(model, str):
+        raise HTTPException(422, "Invalid DashScope model ID")
+    name = (model or "").strip()
+    if asr_catalog.ADAPTERS[adapter] != mode or (name and not asr_catalog.profile(mode, name)):
+        raise HTTPException(422, f"Choose a compatible DashScope {mode} transcription model")
+
+
+@router.post("/transcription/dashscope-models")
+async def dashscope_models(body: DashScopeModelsRequest):
+    """Merge the optional provider listing with known meeting protocols."""
+    import httpx
+
+    mode = body.mode
+    stored = None
+    if body.provider_id:
+        config = get_config().transcription
+        providers = config.file_providers if mode == "file" else config.realtime_providers
+        stored = next((p.api_key for p in providers if p.id == body.provider_id
+                       and asr_catalog.ADAPTERS.get(p.adapter) == mode), None)
+    key = _request_api_key(body.model_dump(), stored).strip()
+    listed = set()
+    status = "builtin"
+    if key:
+        try:
+            async with httpx.AsyncClient(timeout=6) as client:
+                listed = await asyncio.wait_for(asr_catalog.discover(client, key), timeout=10)
+            status = "online"
+        except httpx.HTTPStatusError as exc:
+            status = "denied" if exc.response.status_code in (401, 403) else "offline"
+        except (httpx.HTTPError, ValueError, TypeError, TimeoutError):
+            status = "offline"
+    models = []
+    for name in asr_catalog.choices(mode, listed):
+        spec = asr_catalog.profile(mode, name)
+        models.append(dict(id=name, listed=name in listed, max_language_hints=spec.hints,
+                           instant_words=spec.instant_words, supports_keep_dialect=spec.supports_keep_dialect))
+    return {"status": status, "models": models}
+
+
+async def _check_asr_connection(mode: asr_catalog.Mode, provider, model: str):
+    result = await dashscope_models(DashScopeModelsRequest(mode=mode, provider_id=provider.id))
+    if result["status"] != "online":
+        reason = {"denied": "Check the API key and permissions", "builtin": "Missing API key"}
+        return {"success": False, "error": reason.get(result["status"], "DashScope catalog unavailable")}
+    listed = any(m["id"] == model and m["listed"] for m in result["models"])
+    visibility = "listed" if listed else "not listed"
+    return {"success": True, "message": f"DashScope catalog connected. {model} ({visibility}). "
+                                       "No audio sent. Model access unverified."}
+
+
 @router.get("/transcription/file-providers")
 def list_file_transcription_providers():
     from src.providers.load_state import get_state
@@ -1286,6 +1374,7 @@ def list_file_transcription_providers():
 @router.post("/transcription/file-providers")
 @_serialize_writes
 async def add_file_transcription_provider(provider: TranscriptionProviderConfig):
+    _validate_asr_model("file", provider)
     config = get_config()
     added = _add_to_provider_list(
         config.transcription.file_providers, provider, flag="is_active"
@@ -1299,6 +1388,9 @@ async def add_file_transcription_provider(provider: TranscriptionProviderConfig)
 @_serialize_writes
 async def update_file_transcription_provider(provider_id: str, update: dict = Body()):
     config = get_config()
+    for p in config.transcription.file_providers:
+        if p.id == provider_id:
+            _validate_asr_model("file", p, update)
     invalidate_provider(f"file_trans:{provider_id}")
     found = _apply_provider_update(
         config.transcription.file_providers,
@@ -1398,6 +1490,10 @@ async def test_file_transcription_provider(provider_id: str):
 
         loop = asyncio.get_running_loop()
         instance = await loop.run_in_executor(None, _test)
+
+        if provider.adapter in asr_catalog.ADAPTERS:
+            _validate_asr_model("file", provider)
+            return await _check_asr_connection("file", provider, instance._model)
 
         # Connectivity check for remote providers with base_url
         if provider.base_url:
@@ -1548,6 +1644,7 @@ def list_realtime_transcription_providers():
 @router.post("/transcription/realtime-providers")
 @_serialize_writes
 async def add_realtime_transcription_provider(provider: TranscriptionProviderConfig):
+    _validate_asr_model("realtime", provider)
     config = get_config()
     added = _add_to_provider_list(
         config.transcription.realtime_providers,
@@ -1564,6 +1661,9 @@ async def add_realtime_transcription_provider(provider: TranscriptionProviderCon
 @_serialize_writes
 async def update_realtime_transcription_provider(provider_id: str, update: dict = Body()):
     config = get_config()
+    for p in config.transcription.realtime_providers:
+        if p.id == provider_id:
+            _validate_asr_model("realtime", p, update)
     invalidate_provider(f"rt_trans:{provider_id}")
     found = _apply_provider_update(
         config.transcription.realtime_providers,
@@ -1670,6 +1770,9 @@ async def test_realtime_transcription_provider(provider_id: str):
                 lambda: create_realtime_transcription_provider(provider),
             ),
         )
+        if provider.adapter in asr_catalog.ADAPTERS:
+            _validate_asr_model("realtime", provider)
+            return await _check_asr_connection("realtime", provider, instance._model)
         effective_model = getattr(instance, "_model", None) or provider.model or "(default)"
         return {
             "success": True,

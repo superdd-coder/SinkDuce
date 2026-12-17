@@ -31,3 +31,12 @@ test("a poll racing the upload response produces one attachment card and one sen
   assert.equal(settled[0].key, "temporary")
   assert.equal(settled[0].attachment?.id, a.id)
 })
+
+test("generated outputs never become drafts, including stale composer rows", async () => {
+  const { mergeAttachmentDrafts } = await import("../src/lib/chat-attachments.ts")
+  const output = { id: "output", filename: "model.xlsx", status: "ready", bound: false, generated: { operation: "sample" } }
+  const input = { id: "input", filename: "sample.csv", status: "ready", bound: false }
+  const existing = [{ key: "output", filename: output.filename, status: "ready", attachment: output }]
+  assert.deepEqual(mergeAttachmentDrafts(existing, [output, input], []).map(draft => draft.key), ["input"])
+  assert.deepEqual(mergeAttachmentDrafts(existing, [], []), [])
+})

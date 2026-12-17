@@ -59,7 +59,7 @@ def conversion(tmp_path_factory):
     work = tmp_path_factory.mktemp("office-runtime")
     _write_presentation(work / "charts.pptx")
     script = r'''
-import base64, json, time
+import base64, json, sqlite3, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,9 +99,17 @@ with ThreadPoolExecutor(max_workers=5) as executor:
     parallel = list(executor.map(convert, range(5)))
 store.purge("slides")
 store.purge("parallel")
+# The quota database and live lease-owner markers belong to the whole store.
+# Check both session payloads and their accounting, including upload remnants.
+with sqlite3.connect(store.resources.path) as db:
+    records = db.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
+purged = (records == 0 and not any((store.root / ".uploads").iterdir())
+          and not any(p.name not in {".uploads", ".lease-owners", ".resources.sqlite3",
+                                     ".resources.sqlite3-wal", ".resources.sqlite3-shm"}
+                      for p in store.root.iterdir()))
 print(json.dumps({"status": item.status, "warnings": item.warnings, "native": native,
     "refs": refs, "lazy": lazy, "source_unchanged": unchanged, "seconds": elapsed,
-    "parallel": parallel, "purged": not any(store.root.iterdir())}, ensure_ascii=False))
+    "parallel": parallel, "purged": purged}, ensure_ascii=False))
 '''
     repo = Path(__file__).resolve().parents[1]
     result = subprocess.run(

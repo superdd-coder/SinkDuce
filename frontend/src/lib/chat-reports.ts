@@ -1,3 +1,4 @@
+import { mergeGeneratedFiles, type GeneratedFile } from "./generated-files.ts"
 import { normalizeEvidence, type Evidence } from "./chat-citations.ts"
 import { embeddingSearches, type EmbeddingSearch } from "./embedding-searches.ts"
 
@@ -38,12 +39,13 @@ export function mergeReportChanges(existing: ReportReference[] = [], incoming: u
   return [...merged.values()]
 }
 
-export function applyChatArtifacts<T extends { citations?: Evidence[]; embeddingSearches?: EmbeddingSearch[]; skippedCollections?: string[]; reportChanges?: ReportReference[]; reportReviews?: import("./report-review").ReviewBatch[] }>(message: T, data: Record<string, unknown>): T {
+export function applyChatArtifacts<T extends { citations?: Evidence[]; embeddingSearches?: EmbeddingSearch[]; skippedCollections?: string[]; reportChanges?: ReportReference[]; fileChanges?: GeneratedFile[]; reportReviews?: import("./report-review").ReviewBatch[] }>(message: T, data: Record<string, unknown>): T {
   return { ...message,
     ...(Array.isArray(data.skipped_collections) ? { skippedCollections: data.skipped_collections.filter((id): id is string => typeof id === "string") } : {}),
     ...(Array.isArray(data.embedding_searches) ? { embeddingSearches: embeddingSearches(data.embedding_searches) } : {}),
     ...(Array.isArray(data.report_reviews) ? {reportReviews: data.report_reviews as import("./report-review").ReviewBatch[]} : {}),
     ...(Array.isArray(data.citations) ? { citations: normalizeEvidence(data.citations) } : {}),
+    ...(Array.isArray(data.file_changes) ? { fileChanges: mergeGeneratedFiles(message.fileChanges, data.file_changes) } : {}),
     ...(Array.isArray(data.report_changes) ? { reportChanges: mergeReportChanges(message.reportChanges, data.report_changes) } : {}),
   }
 }
@@ -61,3 +63,5 @@ export function reportSections(markdown: string, omitOpeningTitle = false): { ti
   })
   return headings.length >= 4 && !headings.slice(0, 2).some((h) => /^(目录|contents|table of contents)$/i.test(h.title)) ? headings.slice(0, 32) : []
 }
+
+export { mergeGeneratedFiles } from "./generated-files.ts"

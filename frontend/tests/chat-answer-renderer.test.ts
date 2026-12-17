@@ -64,7 +64,8 @@ test("table rows and streaming text link the same verified excerpt when a model 
     renderToStaticMarkup(createElement(CitationScope, { citations, source, sessionId: "sample" }, child))
   const html = render(createElement(AnswerMarkdown, { source }))
   assert.match(html, /<table\b/)
-  assert.match(html, /Unverified〔\?〕/)
+  assert.match(html, /Unverified/)
+  assert.doesNotMatch(html, /〔\?〕|pm-citation-missing|\[cite:/)
   for (const result of [html, render(createElement(CitationText, { source: row, streaming: true }))]) {
     assert.deepEqual([...result.matchAll(/aria-label="(\d+ · Source \d)"/g)].map(match => match[1]),
       ["1 · Source 1", "2 · Source 0", "1 · Source 1"])
@@ -708,4 +709,27 @@ test('table decisions and a clean reading view hide obsolete redlines while pres
     assert.equal((html.match(/<table\b/g)||[]).length,1)
     assert.doesNotMatch(html,/<del\b|<ins\b|18 crates|Inspect monthly/)
   }
+})
+
+test("the process trail keeps every step in a keyboard-scrollable five-row viewport", async () => {
+  const { MessageBubble } = await server.ssrLoadModule("/src/components/chat/message-bubble.tsx")
+  const html = renderToStaticMarkup(createElement(MessageBubble, {
+    message: { id: "answer", role: "assistant", content: "", isStreaming: true, timeline:
+      Array.from({ length: 8 }, (_, index) => ({
+        id: String(index), type: "tool", tool: `sample-step-${index}`, toolStatus: "done",
+      })),
+    },
+  }))
+  assert.match(html, /<div[^>]*class="pm-chat-trail-viewport"[^>]*tabindex="0"/i)
+  assert.equal((html.match(/>sample-step-\d+</g) || []).length, 8)
+})
+
+test("user messages expose leading skill commands as dialog buttons and preserve the rest of the message", async () => {
+  const { MessageBubble } = await server.ssrLoadModule("/src/components/chat/message-bubble.tsx")
+  const html = renderToStaticMarkup(createElement(MessageBubble, { message: {
+    id: "m", role: "user", content: "/ink $palette Use /tmp/demo",
+    metaInfo: { skills: [{ id: "one", name: "ink" }, { id: "two", name: "palette" }] },
+  } }))
+  assert.equal((html.match(/class="sd-chat-skill-link" aria-haspopup="dialog"/g) ?? []).length, 2)
+  assert.match(html, /Use \/tmp\/demo/)
 })

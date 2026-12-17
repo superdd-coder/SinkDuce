@@ -1,0 +1,11 @@
+# Build the isolated Python environment without the SinkDuce application or data.
+FROM python:3.11.14-slim
+COPY docker/requirements-analysis.txt /analysis-requirements.txt
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r /analysis-requirements.txt \
+    && python -m pip check \
+    && rm /analysis-requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer libreoffice-impress libreoffice-calc fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
+USER 10001:10001

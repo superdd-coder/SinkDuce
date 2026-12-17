@@ -75,6 +75,10 @@ def _meeting_dir(meeting_id: str) -> Path:
     return confine(MEETINGS_DIR / meeting_id, MEETINGS_DIR)
 
 
+def transcript_locator_cache_path(meeting_id: str) -> Path:
+    return _meeting_dir(meeting_id) / "transcript_locators.json"
+
+
 def _write_json(path: Path, data: dict) -> None:
     from src.atomic_io import write_text_atomic
 
@@ -949,6 +953,7 @@ def discard_recording(meeting_id: str) -> Meeting:
         transcript_index_status="",
         transcript_index_collection="",
         transcript_retry_after=0,
+        transcript_index_failures=0,
         transcript_index_error="",
     )
     logger.info("[DISCARD] Meeting %s fully discarded, reset to 'created'", meeting_id)

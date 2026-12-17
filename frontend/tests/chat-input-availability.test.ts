@@ -127,3 +127,11 @@ test('saved report comments enable sending without text and keep a navigation-on
   assert.match(html,/chat.review.pill/)
   assert.doesNotMatch(html,/type="checkbox"/)
 })
+
+test("the composer keeps selected skills outside the editable prompt with accessible details and removal", async () => {
+  const html = await render("/ink /palette Sketch a poster", true)
+  assert.equal((html.match(/class="sd-chat-skill-link" aria-haspopup="dialog"/g) ?? []).length, 2)
+  assert.match(html, /aria-label="common.remove ink"/)
+  assert.match(html, /<textarea\b[^>]*>Sketch a poster<\/textarea>/)
+  assert.doesNotMatch(await render("Compare 1/2", true), /sd-chat-skill-link/)
+})

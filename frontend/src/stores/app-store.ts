@@ -1,4 +1,5 @@
 import type { ReportComment, CommentFocus, ReportCommentDraft, ReviewBatch } from "@/lib/report-review"
+import type { GeneratedFile } from "@/lib/generated-files"
 import { applyChatArtifacts, type ReportReference } from "@/lib/chat-reports"
 import type { Evidence } from "@/lib/chat-citations"
 import type { EmbeddingSearch } from "@/lib/embedding-searches"
@@ -39,7 +40,7 @@ function loadPersisted<T>(key: string, fallback: T): T {
   }
 }
 
-export type SidebarView = "chat" | "database" | "recall" | "meeting" | "llm_provider"
+export type SidebarView = "chat" | "database" | "agents" | "recall" | "meeting" | "llm_provider"
 
 /** 来源健康状态（SourcePill）。unknown = 尚未探测到。 */
 export type SourceHealthState = "online" | "offline" | "revoked" | "unknown"
@@ -91,6 +92,8 @@ export interface ThinkingSummary {
 }
 
 export interface MetaInfo {
+  skills?: { id: string; name: string }[]
+  agent?: { id: string }
   provider?: string
   model?: string
   search_mode?: string
@@ -128,6 +131,7 @@ export interface Message {
   noteChanges?: NoteChange[]
   citations?: Evidence[]
   reportChanges?: ReportReference[]
+  fileChanges?: GeneratedFile[]
   reportReviews?: ReviewBatch[]
   isStreaming?: boolean
   thinkingSteps?: ThinkingIteration[]
@@ -221,6 +225,10 @@ interface AppState {
   setRecallCollections: (ids: string[]) => void
   toggleRecallCollection: (id: string) => void
 
+  skillSettingsId: string | null
+  setSkillSettingsId: (id: string | null) => void
+  activeAgentId: string | null
+  setActiveAgentId: (id: string | null) => void
   activeProvider: string | null
   setActiveProvider: (id: string | null) => void
   activeModel: string | null
@@ -239,26 +247,26 @@ interface AppState {
   setLastMessageThinkingSteps: (steps: ThinkingIteration[]) => void
   setLastMessageThinkingSummary: (summary: ThinkingSummary | undefined) => void
   setLastMessageThinkingContent: (token: string) => void
-  appendTimelineThinking: (token: string) => void
-  setTimelineToolSummary: (summary: ThinkingSummary | undefined) => void
-  setTimelineToolStatus: (status: string) => void
-  startTimelineTool: (info?: {
+  appendTimelineThinking: (token: string, sessionId: string) => void
+  setTimelineToolSummary: (summary: ThinkingSummary | undefined, sessionId: string) => void
+  setTimelineToolStatus: (status: string, sessionId: string) => void
+  startTimelineTool: (info: {
     tool?: string
     raw_query?: string
     source_type?: string
-  }) => void
-  finishTimelineTool: (info?: {
+  }, sessionId: string) => void
+  finishTimelineTool: (info: {
     status?: TimelineToolStatus
     sources_count?: number
     source_type?: string
     content?: string
     tool?: string
-  }) => void
+  }, sessionId: string) => void
   /** Force any non-terminal tool rows to done (when answer tokens start). */
   closeOpenTimelineTools: () => void
   setLastMessageHasToolCall: () => void
   finishLastMessage: () => void
-  flushLastMessageToThinking: () => void
+  flushLastMessageToThinking: (sessionId: string) => void
   setStreaming: (v: boolean) => void
 
   isOnline: boolean
@@ -399,6 +407,18 @@ function _saveActiveToCache() {
   }
 }
 
+// Background tools belong to the turn that started them, even if the user
+// switches conversations while a tool or a confirmation dialog is open.
+function updateTimeline(sid: string, update: (s: { messages: Message[] }) => { messages: Message[] }) {
+  const state = useAppStore.getState()
+  const active = state.sessionId === sid
+  const messages = active ? state.messages : _sessionCache.get(sid)
+  if (!messages?.at(-1)?.isStreaming || messages.at(-1)?.role !== "assistant") return
+  const next = update({ messages })
+  _sessionCache.set(sid, next.messages)
+  if (active) useAppStore.setState(next)
+}
+
 export const useAppStore = create<AppState>((set) => ({
   qaDrafts: {},
   setQaDraft: (key, value) => set(s => {
@@ -471,6 +491,13 @@ export const useAppStore = create<AppState>((set) => ({
     // Only guard if navigating away from meeting view
     if (state.sidebarView === "meeting" && view !== "meeting" && state.navigationGuard) {
       if (!state.navigationGuard()) return
+    }
+    if (state.sidebarView === "agents" && view !== "agents" && typeof window !== "undefined") {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has("agent")) {
+        url.searchParams.delete("agent")
+        window.history.replaceState(null, "", url)
+      }
     }
     writeSourceScoped("rag_sidebarView", view)
     set({ sidebarView: view })
@@ -567,6 +594,13 @@ export const useAppStore = create<AppState>((set) => ({
 
   // 按来源隔离：这两个值会直接进请求体（use-stream → provider_id/model），
   // 残留对方的 id 会被后端静默降级成默认模型（不报错，只让用户疑惑）
+  skillSettingsId: null,
+  setSkillSettingsId: (id) => set({ skillSettingsId: id }),
+  activeAgentId: readSourceScoped<string | null>("rag_activeAgentId", null),
+  setActiveAgentId: (id) => {
+    writeSourceScoped("rag_activeAgentId", id)
+    set({ activeAgentId: id })
+  },
   activeProvider: readSourceScoped<string | null>("rag_activeProvider", null),
   setActiveProvider: (id) => {
     writeSourceScoped("rag_activeProvider", id)
@@ -597,8 +631,8 @@ export const useAppStore = create<AppState>((set) => ({
       next.push({ ...last, content: last.content + token })
       return { messages: next }
     }),
-  flushLastMessageToThinking: () =>
-    set((s) => {
+  flushLastMessageToThinking: (sid) =>
+    updateTimeline(sid, (s) => {
       const msgs = [...s.messages]
       if (msgs.length > 0) {
         const last = msgs[msgs.length - 1]
@@ -660,8 +694,8 @@ export const useAppStore = create<AppState>((set) => ({
       }
       return { messages: msgs }
     }),
-  appendTimelineThinking: (token) =>
-    set((s) => {
+  appendTimelineThinking: (token, sid) =>
+    updateTimeline(sid, (s) => {
       const msgs = [...s.messages]
       if (msgs.length > 0) {
         const last = msgs[msgs.length - 1]
@@ -676,8 +710,8 @@ export const useAppStore = create<AppState>((set) => ({
       }
       return { messages: msgs }
     }),
-  startTimelineTool: (info) =>
-    set((s) => {
+  startTimelineTool: (info, sid) =>
+    updateTimeline(sid, (s) => {
       const msgs = [...s.messages]
       if (msgs.length > 0) {
         const last = msgs[msgs.length - 1]
@@ -709,8 +743,8 @@ export const useAppStore = create<AppState>((set) => ({
       }
       return { messages: msgs }
     }),
-  finishTimelineTool: (info) =>
-    set((s) => {
+  finishTimelineTool: (info, sid) =>
+    updateTimeline(sid, (s) => {
       const msgs = [...s.messages]
       if (msgs.length > 0) {
         const last = msgs[msgs.length - 1]
@@ -757,8 +791,8 @@ export const useAppStore = create<AppState>((set) => ({
       }
       return { messages: msgs }
     }),
-  setTimelineToolSummary: (summary) =>
-    set((s) => {
+  setTimelineToolSummary: (summary, sid) =>
+    updateTimeline(sid, (s) => {
       const msgs = [...s.messages]
       if (msgs.length > 0) {
         const last = msgs[msgs.length - 1]
@@ -774,8 +808,8 @@ export const useAppStore = create<AppState>((set) => ({
       }
       return { messages: msgs }
     }),
-  setTimelineToolStatus: (status) =>
-    set((s) => {
+  setTimelineToolStatus: (status, sid) =>
+    updateTimeline(sid, (s) => {
       const msgs = [...s.messages]
       if (msgs.length > 0) {
         const last = msgs[msgs.length - 1]
@@ -1046,10 +1080,16 @@ export const useAppStore = create<AppState>((set) => ({
         // Clear immediately so we never show another session's messages under this id
         messages: [],
       })
+      // A live turn or a completed local restore supersedes this request,
+      // including when the user has since returned to the same session.
+      const ownsLoad = () => {
+        const current = useAppStore.getState()
+        return current.sessionId === sessionId && current.sessionLoading &&
+          current.sessionHydratedId !== sessionId && !_streamAborts.has(sessionId)
+      }
       try {
         const detail = await getSession(sessionId)
-        // Drop stale response if user switched sessions mid-fetch
-        if (useAppStore.getState().sessionId !== sessionId) return
+        if (!ownsLoad()) return
         set({
           messages: detail.messages
             .filter((m) => m.role === "user" || m.role === "assistant")
@@ -1058,7 +1098,7 @@ export const useAppStore = create<AppState>((set) => ({
               const summary = meta.thinking_summary as ThinkingSummary | undefined
               // Skip assistant messages that are just tool-call placeholders
               // (no visible content, only function call metadata)
-              if (m.role === "assistant" && !m.content && meta.tool_calls && !meta.note_changes?.length && !meta.report_changes?.length) {
+              if (m.role === "assistant" && !m.content && meta.tool_calls && !meta.note_changes?.length && !meta.report_changes?.length && !meta.file_changes?.length) {
                 return null
               }
               const timeline = buildTimelineFromMeta(meta)
@@ -1086,7 +1126,7 @@ export const useAppStore = create<AppState>((set) => ({
         await useAppStore.getState().applySessionConfig(detail.config)
       } catch {
         // Invalid / deleted session — clear selection so next send creates a new one
-        if (useAppStore.getState().sessionId === sessionId) {
+        if (ownsLoad()) {
           set({
             sessionId: null,
             sessionHydratedId: null,
@@ -1115,6 +1155,7 @@ export const useAppStore = create<AppState>((set) => ({
     // 五项**全部写入**（缺失项已由 resolveSessionConfig 补成默认）。
     // 曾经是「有值才写」，导致打开已有会话时 store 仍留着上一个会话的配置
     // ——一旦发送就把错配置写进本会话，级联污染（2026-09-16 用户报的 bug）。
+    st.setActiveAgentId(config?.agent_id ?? null)
     st.setActiveProvider(resolved.provider_id)
     st.setActiveModel(resolved.model)
     st.setSelectedCollections(resolved.collections)

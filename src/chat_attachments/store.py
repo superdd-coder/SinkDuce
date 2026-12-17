@@ -57,10 +57,11 @@ class AttachmentStore:
         finally:
             self.resources.abort(lease)
 
-    def commit_upload(self, lease, filename: str, size: int, *, check=None) -> Attachment:
+    def commit_upload(self, lease, filename: str, size: int, *, check=None, generated=None, preview_data=None) -> Attachment:
         filename = self.validate_filename(filename)
         a = Attachment(id=lease.id, session_id=lease.session_id, filename=filename,
-                       size=size, created_at=datetime.now(UTC).isoformat())
+                       size=size, created_at=datetime.now(UTC).isoformat(),
+                       **({"generated": generated, "status": "ready", "parser": "generated"} if generated else {}))
         with _LOCK:
             d = self._dir(a.session_id, a.id)
 
@@ -71,10 +72,15 @@ class AttachmentStore:
                     raise ValueError("The attachment upload is incomplete")
                 d.mkdir(parents=True)
                 self.upload_path(lease).replace(d / ("source" + Path(filename).suffix.lower()))
+                if preview_data:
+                    (d / "pages.pdf").write_bytes(preview_data)
+                if generated:
+                    (d / "parsed.md").write_text("", encoding="utf-8")
+                    (d / "parsed.json").write_text('{"images":[],"position_map":[]}', encoding="utf-8")
                 self._write(a)
 
             try:
-                self.resources.commit(lease, size, publish)
+                self.resources.commit(lease, size + len(preview_data or b""), publish)
             except BaseException:
                 shutil.rmtree(d, ignore_errors=True)
                 self.resources.abort(lease)

@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from src.config import TranscriptionProviderConfig
+from src.meeting.transcription import dashscope_models as catalog
 from src.meeting.models import TranscriptSegment, TranscriptionResult
 from src.meeting.transcription.base import FileTranscriptionProvider
 from src.meeting.transcription.registry import file_transcription_registry
@@ -26,7 +27,7 @@ _DEFAULT_HTTP_URL = "https://dashscope.aliyuncs.com/api/v1"
 # Selectable file ASR models (provider config.model).
 MODEL_FUN_ASR = "fun-asr"
 MODEL_QWEN_FILETRANS = "qwen-audio-3.0-asr-flash-filetrans"
-ALLOWED_FILE_MODELS = (MODEL_FUN_ASR, MODEL_QWEN_FILETRANS)
+ALLOWED_FILE_MODELS = (*catalog.choices("file"), MODEL_QWEN_FILETRANS)
 _DEFAULT_FILE_MODEL = MODEL_FUN_ASR
 _MAX_RETRIES = 3
 _RETRY_BASE_DELAY = 2.0  # seconds
@@ -154,7 +155,7 @@ def _require_dashscope() -> None:
 def resolve_file_model(model: str | None) -> str:
     """Normalize provider config model to an allowed DashScope file ASR id."""
     m = (model or "").strip()
-    if m in ALLOWED_FILE_MODELS:
+    if catalog.profile("file", m):
         return m
     if m:
         logger.warning(
@@ -283,7 +284,7 @@ class DashScopeFileTranscription(FileTranscriptionProvider):
 
     Model is selected via ``config.model``:
       - ``fun-asr`` (default) — precompiled hot words via VocabularyService
-      - ``qwen-audio-3.0-asr-flash-filetrans`` — instant ``vocabulary`` dict
+      - Qwen-Audio Filetrans — instant ``vocabulary`` dict
     """
 
     supports_hot_words = True
@@ -298,25 +299,24 @@ class DashScopeFileTranscription(FileTranscriptionProvider):
         {"code": "id", "label": "Indonesian"},
         {"code": "ms", "label": "Malay"},
     ]
-    SUPPORTED_MODELS = [
-        {"value": MODEL_FUN_ASR, "label": "fun-asr (FunASR cloud)"},
-        {"value": MODEL_QWEN_FILETRANS, "label": "qwen-audio-3.0-asr-flash-filetrans"},
-    ]
+    SUPPORTED_MODELS = [{"value": m, "label": m} for m in catalog.choices("file")]
 
     @classmethod
     def max_language_hints(cls, model: str | None = None) -> int:
-        return 4 if resolve_file_model(model) == MODEL_QWEN_FILETRANS else 1
+        return catalog.profile("file", resolve_file_model(model)).hints
 
     def __init__(self, config: TranscriptionProviderConfig):
         _require_dashscope()
         self._api_key = config.api_key
         self._model = resolve_file_model(config.model)
+        self._profile = catalog.profile("file", self._model)
+        self._keep_dialect = self._profile.supports_keep_dialect and config.keep_dialect
         self._http_url = _DEFAULT_HTTP_URL
         logger.info("[DashScope] File transcription model=%s", self._model)
 
     def _uses_precompiled_vocabulary(self) -> bool:
         """Fun-ASR uses VocabularyService; Qwen uses instant vocabulary dict."""
-        return self._model == MODEL_FUN_ASR
+        return not self._profile.instant_words
 
     def _create_vocabulary(self, hot_words: list) -> str | None:
         """Create a cloud-side hot words vocabulary and return its ID (Fun-ASR).
@@ -407,26 +407,25 @@ class DashScopeFileTranscription(FileTranscriptionProvider):
     ) -> TranscriptionResult:
         """Upload local file to DashScope OSS, then use batch Transcription API."""
         from dashscope import Files
-        dashscope.api_key = self._api_key
         file_id = None
 
         try:
             logger.info("Uploading local file to DashScope: %s", file_path)
             upload_result = _retry_with_backoff(
-                lambda: Files.upload(file_path=file_path, purpose="inference"),
+                lambda: Files.upload(file_path=file_path, purpose="inference", api_key=self._api_key),
                 description="file upload",
             )
             file_id = _file_id_from_upload(upload_result)
             logger.info("File uploaded, file_id=%s", file_id)
 
-            oss_url = wait_oss_url(lambda: Files.get(file_id=file_id))
+            oss_url = wait_oss_url(lambda: Files.get(file_id=file_id, api_key=self._api_key))
             logger.info("Got OSS URL for file")
 
             return self._transcribe_from_url(oss_url, language_hints, hot_words)
         finally:
             if file_id:
                 try:
-                    Files.delete(file_id=file_id)
+                    Files.delete(file_id=file_id, api_key=self._api_key)
                     logger.info("Deleted uploaded file from DashScope: %s", file_id)
                 except Exception:
                     logger.warning("Failed to delete uploaded file: %s", file_id)
@@ -438,16 +437,18 @@ class DashScopeFileTranscription(FileTranscriptionProvider):
         hot_words: list | None = None,
     ) -> TranscriptionResult:
         """Transcribe via async Transcription API (requires public URL)."""
-        dashscope.api_key = self._api_key
         dashscope.base_http_api_url = self._http_url
 
         vocab_id: str | None = None
         try:
             kwargs: dict[str, Any] = {
                 "model": self._model,
+                "api_key": self._api_key,
                 "file_urls": [file_url],
                 "diarization_enabled": True,
             }
+            if self._keep_dialect:
+                kwargs["keep_dialect"] = True
             from src.meeting.transcription.base import clip_language_hints
 
             clipped = clip_language_hints(
@@ -475,8 +476,7 @@ class DashScopeFileTranscription(FileTranscriptionProvider):
                         )
 
             logger.info(
-                "Submitting URL-based transcription: model=%s url=%s",
-                self._model, file_url,
+                "Submitting URL-based transcription: model=%s", self._model,
             )
             task_response = _retry_with_backoff(
                 lambda: Transcription.async_call(**kwargs),
@@ -497,7 +497,7 @@ class DashScopeFileTranscription(FileTranscriptionProvider):
             )
             while True:
                 time.sleep(5)
-                status_response = Transcription.fetch(task=task_id)
+                status_response = Transcription.fetch(task=task_id, api_key=self._api_key)
                 if status_response.output is None:
                     logger.error(
                         "Transcription task %s returned null output: %s",

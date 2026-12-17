@@ -238,7 +238,7 @@ def _ensure_transcript_index(meeting_id: str) -> None:
     meeting = store.get_meeting(meeting_id)
     if meeting is None:
         return
-    if (meeting.transcript_index_status or "") in ("ready", "building"):
+    if (meeting.transcript_index_status or "") in ("ready", "building", "failed"):
         return
     sentences = store.get_sentences(meeting_id)
     transcript = store.get_transcript(meeting_id)
@@ -1380,6 +1380,13 @@ async def realtime_transcribe(websocket: WebSocket, meeting_id: str):
             asyncio.create_task, _safe_send({"type": "live_summary", "state": snapshot})
         )
 
+    pending_captions: set[asyncio.Task] = set()
+
+    def _send_caption(payload):
+        task = asyncio.create_task(_safe_send(payload))
+        pending_captions.add(task)
+        task.add_done_callback(pending_captions.discard)
+
     def on_segment(segment, is_final, key):
         try:
             if is_final:
@@ -1415,9 +1422,7 @@ async def realtime_transcribe(websocket: WebSocket, meeting_id: str):
                 "is_final": is_final,
             }
             stats["segments_out"] += 1
-            main_loop.call_soon_threadsafe(
-                asyncio.create_task, _safe_send(payload)
-            )
+            main_loop.call_soon_threadsafe(_send_caption, payload)
         except Exception as exc:
             print(f"[REALTIME-WS] >>> on_segment error: {exc!r}", flush=True)
 
@@ -1619,6 +1624,12 @@ async def realtime_transcribe(websocket: WebSocket, meeting_id: str):
             )
             await provider.stop()
             provider_already_stopped = True
+            if translation_target:
+                # session.finished follows the last SDK callback. Drain its
+                # queued send before the client snapshots bilingual captions.
+                await asyncio.sleep(0)
+                await asyncio.gather(*pending_captions)
+                await _safe_send({"type": "translation_flushed"})
             await asyncio.sleep(2.0)
             # Recording stopped → squeeze one final summary round (to_thread:
             # LLM latency must not block the event loop). Skipped for engine
@@ -1694,7 +1705,10 @@ async def start_transcript_index(meeting_id: str):
     transcript = store.get_transcript(meeting_id)
     if not sentences and not transcript:
         raise HTTPException(400, "No transcript available")
-    store.update_meeting(meeting_id, transcript_index_status="building", transcript_index_error="")
+    store.update_meeting(
+        meeting_id, transcript_index_status="building", transcript_index_error="",
+        transcript_retry_after=0, transcript_index_failures=0,
+    )
     task_manager.create_task(
         filename=f"tx-index:{meeting_id}",
         task_type="meeting_transcript_index",

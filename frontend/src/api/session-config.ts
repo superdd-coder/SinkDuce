@@ -11,6 +11,7 @@
  */
 
 export interface SessionConfig {
+  agent_id?: string | null
   provider_id?: string | null
   model?: string | null
   web_search?: boolean
@@ -112,6 +113,7 @@ export function pickRestorableConfig(
  * 注意与**新建会话**的区别：新建会话不调用本函数（保持"粘手"，沿用当前值）。
  */
 export interface ResolvedSessionConfig {
+  agent_id?: string | null
   /** null = 不指定，由上层挑默认 provider */
   provider_id: string | null
   /** null = 用该 provider 的默认模型 */
