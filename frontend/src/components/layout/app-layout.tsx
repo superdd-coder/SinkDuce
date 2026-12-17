@@ -6,6 +6,7 @@ import { Sidebar } from "./sidebar"
 import { LogViewer } from "./log-viewer"
 import { PerfHud } from "./perf-hud"
 import { recordRender } from "@/lib/perf-hud"
+import { AgentWorkspaceView } from "@/components/agent-workspace/agent-workspace-view"
 import { ChatView } from "@/components/chat/chat-view"
 import { DatabaseView } from "@/components/database/database-view"
 import { RecallView } from "@/components/recall/recall-view"
@@ -46,6 +47,7 @@ const MemoLLMProviderView = memo(function MemoLLMProviderView(_props: ViewProps)
 
 const views = {
   chat: MemoChatView,
+  agents: AgentWorkspaceView,
   database: MemoDatabaseView,
   recall: MemoRecallView,
   meeting: MemoMeetingView,
@@ -75,6 +77,17 @@ export function AppLayout() {
   // App-wide change stream: peers' actions invalidate this client's stale
   // surfaces (multi-device sync). Mounted once, here at the layout root.
   useAppEvents()
+
+  useEffect(() => {
+    const showAgentLink = () => {
+      if (new URLSearchParams(window.location.search).has("agent")) {
+        useAppStore.getState().setSidebarView("agents")
+      }
+    }
+    showAgentLink()
+    window.addEventListener("popstate", showAgentLink)
+    return () => window.removeEventListener("popstate", showAgentLink)
+  }, [])
 
   // 来源切换遮罩清理：切换 = 设 data-switching + reload；新页面挂载即清除，
   // 遮罩只在「旧页面 → reload 完成」的窗口可见。
@@ -265,7 +278,7 @@ export function AppLayout() {
                     ? "is-idle is-warm"
                     : "is-idle"
               const floatChrome =
-                key === "database" || key === "chat" || key === "meeting"
+                key === "database" || key === "chat" || key === "meeting" || key === "agents"
               return (
                 <div
                   key={key}

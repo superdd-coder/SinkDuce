@@ -301,6 +301,7 @@ export interface TranscriptionProvider {
   is_active: boolean
   models_downloaded?: boolean
   language_hints_config?: LanguageHintOption[]
+  keep_dialect?: boolean
   /** DashScope LiveTranslate dedicated workspace (optional). */
   workspace_id?: string
 }

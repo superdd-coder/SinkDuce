@@ -648,3 +648,88 @@ def test_rebuild_recovery_rechecks_the_original_device(indexes, monkeypatch, rev
             authorize.assert_called_once_with(device, "collection.update", {"collection_id": "library"})
 
     asyncio.run(run())
+
+
+def test_transcript_index_retry_reuses_locators_and_eventually_pauses(indexes, monkeypatch):
+    from types import SimpleNamespace
+    from src.meeting.models import MeetingStatus
+    from src.providers import embedding
+    from src.tasks import task_manager
+
+    db, _, _, _, _ = indexes
+    meeting = store.create_meeting("Example operations review")
+    store.save_sentences(meeting.id, [{"sentence_id": "stt_sample", "original_text": "Review the weekly inventory."}])
+    store.update_meeting(meeting.id, status=MeetingStatus.completed)
+
+    llm = Mock()
+    llm._model = "example-chat"
+    llm._base_url = "https://example.test/v1"
+    llm.generate.return_value = '{"contexts":[{"id":0,"context":"weekly inventory"}]}'
+    monkeypatch.setattr("src.meeting.service._resolve_meeting_llm", lambda: llm)
+    monkeypatch.setattr(transcript_index, "format_transcript_for_locator", lambda _: "Review the weekly inventory.")
+
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    remote = Mock(dimensions=3)
+    remote.embed_texts.side_effect = [TooManyRequests("rate limited")] * 4 + [[[1.0, 0.0, 0.0]]]
+    monkeypatch.setattr(embedding, "create_embedding_provider", lambda _: remote)
+    clock = [10000.0]
+    monkeypatch.setattr(transcript_index, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(embedding_index, "time", SimpleNamespace(time=lambda: clock[0]))
+    scheduled = []
+    monkeypatch.setattr(task_manager, "get_active_tasks", lambda **_: [])
+    monkeypatch.setattr(task_manager, "create_task", lambda **kw: scheduled.append(kw["meeting_id"]))
+
+    for number, delay in enumerate((300, 900, 3600, 0), 1):
+        with pytest.raises(TooManyRequests):
+            transcript_index.index_from_store(meeting.id)
+        state = store.get_meeting(meeting.id)
+        assert state.transcript_index_failures == number
+        assert state.transcript_retry_after == (clock[0] + delay if delay else 0)
+        assert llm.generate.call_count == 1
+        if delay:
+            embedding_index.reconcile()
+            assert len(scheduled) == number - 1
+            clock[0] += delay
+            embedding_index.reconcile()
+            assert scheduled[-1] == meeting.id and len(scheduled) == number
+    embedding_index.reconcile(retry_now=True)
+    assert len(scheduled) == 3
+
+    assert transcript_index.index_from_store(meeting.id) == 1
+    assert llm.generate.call_count == 1
+    assert "weekly inventory" in remote.embed_texts.call_args.args[0][0]
+    assert store.get_meeting(meeting.id).transcript_index_failures == 0
+
+
+def test_existing_scheduled_transcript_retry_can_restore_vectors_without_new_llm_calls(indexes, monkeypatch):
+    from src.meeting.models import MeetingStatus
+
+    meeting = store.create_meeting("Example meeting")
+    store.save_sentences(meeting.id, [{"sentence_id": "stt_example", "original_text": "Review sample totals."}])
+    store.update_meeting(
+        meeting.id, status=MeetingStatus.completed,
+        transcript_index_status="failed", transcript_retry_after=1,
+    )
+    llm = Mock()
+    monkeypatch.setattr("src.meeting.service._resolve_meeting_llm", lambda: llm)
+    monkeypatch.setattr(transcript_index, "format_transcript_for_locator", lambda _: "Review sample totals.")
+
+    assert transcript_index.index_from_store(meeting.id) == 1
+    llm.generate.assert_not_called()
+    assert store.get_meeting(meeting.id).transcript_index_status == "ready"
+
+
+def test_transcript_retry_honors_longer_provider_backoff_and_stops_on_permanent_errors(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(transcript_index, "time", SimpleNamespace(time=lambda: 1000.0))
+    throttled = ValueError()
+    throttled.status_code = 429
+    throttled.response = SimpleNamespace(headers={"Retry-After": "1200"})
+    assert transcript_index._retry_deadline(1, throttled) == 2200
+
+    invalid = ValueError()
+    invalid.status_code = 401
+    assert transcript_index._retry_deadline(1, invalid) == 0

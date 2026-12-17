@@ -127,7 +127,7 @@ test("PDF preview loads authenticated source bytes and revokes its URL on close"
   } finally { URL.revokeObjectURL = originalRevoke }
 })
 
-test("PPT preview uses converted PDF pages while explicit download keeps the original presentation", async () => {
+for (const extension of ["PPTX", "XLSX"]) test(extension + " preview uses converted PDF pages while download keeps original", async () => {
   const preview = new Blob(["converted PDF"], { type: "application/pdf" })
   const original = new Blob(["original PPTX"])
   let previewCalls = 0
@@ -146,7 +146,7 @@ test("PPT preview uses converted PDF pages while explicit download keeps the ori
     getChatAttachmentSource: async () => { sourceCalls++; return original },
   })
   try {
-    const props = { attachment: { ...attachment, filename: "slides.PPTX" }, onClose() {}, triggerRef: { current: null } }
+    const props = { attachment: { ...attachment, filename: "slides." + extension, generated: {} }, onClose() {}, triggerRef: { current: null } }
     h.render(props)
     await h.flush()
     const tree = h.render(props)
@@ -157,7 +157,7 @@ test("PPT preview uses converted PDF pages while explicit download keeps the ori
     assert.equal(sourceCalls, 0)
     await tree.find((e) => e.props["aria-label"] === "chat.attachments.download")!.props.onClick()
     assert.equal(sourceCalls, 1)
-    assert.equal(anchors[0].download, "slides.PPTX")
+    assert.equal(anchors[0].download, "slides." + extension)
     assert.equal(urls.get(anchors[0].href), original)
   } finally {
     h.dispose()

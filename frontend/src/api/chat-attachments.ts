@@ -14,6 +14,7 @@ export interface ChatAttachment {
   image_count: number
   bound: boolean
   created_at: string
+  generated?: Record<string, unknown> | null
 }
 
 export interface ChatAttachmentTypes {

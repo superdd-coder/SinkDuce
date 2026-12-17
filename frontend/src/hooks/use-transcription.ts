@@ -1,3 +1,4 @@
+import { finishTranslation } from "./finish-translation"
 import { useRef, useState, useCallback } from "react"
 import { toast } from "sonner"
 import {
@@ -48,6 +49,7 @@ export function useTranscription(meetingId: string | null) {
 
   const segmentMapRef = useRef<Map<string, InternalSegment>>(new Map())
   const sessionCounterRef = useRef(0)
+  const translationOffsetRef = useRef<number | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const meetingIdRef = useRef(meetingId)
   meetingIdRef.current = meetingId
@@ -218,6 +220,7 @@ export function useTranscription(meetingId: string | null) {
     if (params.length > 0) wsUrl += `?${params.join("&")}`
 
     const offset = durationRef.current
+    translationOffsetRef.current = translationTarget ? offset : null
     // 每次连接（含**自动重连**）独占一个 key 空间：云端 sentence_id 会跨会话
     // 从 0 重新计数，若不隔离，重连后的新句会覆盖上一会话的旧句（旧文字从
     // transcript 与最终保存里一起消失，表现为"漏句"）。切引擎路径原本就靠
@@ -574,41 +577,52 @@ export function useTranscription(meetingId: string | null) {
         currentPartialTranslation: "",
       }))
 
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
+      const mid = meetingIdRef.current
+      const onFinalized = onFinalizedRef.current
+      const persist = async (segments: TranscriptSegment[]) => {
+        if (mid && segments.length > 0) {
+          const text = segments.map(s => s.text).join(" ")
+          try {
+            await saveMeetingTranscript(mid, { segments, text })
+          } catch (err) {
+            toast.error(`Failed to save transcript: ${err instanceof Error ? err.message : String(err)}`)
+            return
+          }
+        }
+        if (mid === meetingIdRef.current) onFinalized?.(segments)
+      }
+      const ws = wsRef.current
+      if (ws?.readyState === WebSocket.OPEN) {
+        const offset = translationOffsetRef.current
+        if (offset !== null) {
+          const session = sessionCounterRef.current
+          // Keep the recording owner's snapshot even if another meeting opens.
+          const captions = new Map(segmentMapRef.current)
+          return finishTranslation(ws, data => {
+            const key = `s${session}:${data.key}`
+            captions.set(key, {
+              __key: key, __partial: false, text: data.text, translation: data.translation,
+              start: data.start + offset, end: data.end + offset, speaker_id: data.speaker_id,
+            })
+          }).then(() => {
+            if (wsRef.current === ws) disconnect({ intentional: true })
+            return persist(Array.from(captions.values())
+              .sort((a, b) => a.start - b.start)
+              .map(({ __key, __partial, ...rest }) => rest))
+          })
+        }
         try {
-          wsRef.current.send(JSON.stringify({ action: "stop" }))
-          console.log("[RealtimeTranscription] Sent stop signal, waiting for flush")
+          ws.send(JSON.stringify({ action: "stop" }))
         } catch (err) {
           console.warn("[RealtimeTranscription] Failed to send stop signal:", err)
         }
         setTimeout(() => {
-          console.log("[RealtimeTranscription] Flush window elapsed, closing WebSocket")
-          disconnect({ intentional: true })
+          if (wsRef.current === ws) disconnect({ intentional: true })
         }, 2000)
       } else {
         disconnect({ intentional: true })
       }
-
-      const mid = meetingIdRef.current
-      if (mid && finals.length > 0) {
-        const text = finals.map((s) => s.text).join(" ")
-        saveMeetingTranscript(mid, { segments: finals, text })
-          .then(() => {
-            console.log(
-              "[RealtimeTranscription] Saved %d segments to backend",
-              finals.length,
-            )
-            onFinalizedRef.current?.(finals)
-          })
-          .catch((err) => {
-            console.error("[RealtimeTranscription] Failed to save transcript:", err)
-            toast.error(
-              `Failed to save transcript: ${err instanceof Error ? err.message : String(err)}`,
-            )
-          })
-      } else {
-        onFinalizedRef.current?.(finals)
-      }
+      void persist(finals)
     },
     [cancelTranscriptCheckpoint, disconnect],
   )

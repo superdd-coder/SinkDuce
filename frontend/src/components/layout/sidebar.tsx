@@ -2,7 +2,7 @@ import { useLayoutEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { cn } from "@/lib/utils"
 import { useAppStore, type SidebarView } from "@/stores/app-store"
-import { ArrowUpCircle, BookOpen, FlaskConical, Info, MessageCircle, Mic, Settings2, type LucideIcon } from "lucide-react"
+import { ArrowUpCircle, Bot, BookOpen, FlaskConical, Info, MessageCircle, Mic, Settings2, type LucideIcon } from "lucide-react"
 import { EDITION_LABEL } from "#edition/edition-label"
 import { useUpdateCheck } from "@/hooks/use-update-check"
 import { useT } from "@/i18n/use-t"
@@ -22,12 +22,14 @@ export function Sidebar() {
   const ALL_NAV: Array<{ view: SidebarView; label: string; Icon: LucideIcon }> = [
     { view: "chat", label: t("nav.chat"), Icon: MessageCircle },
     { view: "database", label: t("nav.library"), Icon: BookOpen },
+    { view: "agents", label: t("agentWorkspace.title"), Icon: Bot },
     { view: "meeting", label: t("nav.meeting"), Icon: Mic },
     { view: "recall", label: t("nav.recall"), Icon: FlaskConical },
     { view: "llm_provider", label: t("nav.settings"), Icon: Settings2 },
   ]
   const navItems: Array<{ view: SidebarView; label: string; Icon: LucideIcon }> = ALL_NAV.filter((it) => {
     if (!identity) return true // 画像未到：先全显示（首帧不闪），到货后收窄
+    if (it.view === "agents") return mod("chat")
     if (it.view === "meeting") return identity.domains?.meeting !== false
     const key =
       it.view === "llm_provider" ? "settings" : (it.view as string)

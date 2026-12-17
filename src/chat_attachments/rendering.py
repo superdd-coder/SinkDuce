@@ -6,6 +6,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -33,6 +34,13 @@ def office_pdf(source: Path) -> Path | None:
         return destination
     with tempfile.TemporaryDirectory(prefix=".office-", dir=source.parent) as work:
         work = Path(work)
+        # A fresh headless profile on macOS may miss the system CJK fonts.
+        if sys.platform == "darwin":
+            font = Path("/System/Library/Fonts/Hiragino Sans GB.ttc")
+            if font.is_file():
+                fonts = work / "profile" / "user" / "fonts"
+                fonts.mkdir(parents=True)
+                (fonts / "Hiragino.ttc").symlink_to(font)
         profile = (work / "profile").as_uri()
         result = subprocess.run(
             [binary, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf",

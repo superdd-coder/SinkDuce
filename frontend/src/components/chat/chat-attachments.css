@@ -85,3 +85,14 @@
 @media (prefers-reduced-motion: reduce) {
   .pm-attachment-card, .pm-attachment-parse-details > summary svg { transition: none; }
 }
+
+.pm-generated-files { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.pm-generated-file {
+  display: flex; align-items: center; gap: 4px; min-width: 0; max-width: min(340px, 100%);
+  padding: 4px; border-radius: 9px; background: var(--sd-field);
+  border: 1px solid color-mix(in srgb, var(--sd-muted) 20%, transparent);
+}
+.pm-generated-file > button { display: flex; align-items: center; border-radius: 6px; padding: 5px 7px; font-size: 13px; }
+.pm-generated-file > button:hover { background: var(--sd-hover); }
+.pm-generated-open { min-width: 0; gap: 7px; }
+.pm-generated-open > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

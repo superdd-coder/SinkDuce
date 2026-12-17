@@ -1,3 +1,5 @@
+import { UserMessageText } from "./chat-skill-link"
+import { GeneratedFileCards } from "./generated-file-cards"
 import { ReportReviewHistory } from "./report-review-chip"
 import { CitationScope } from "./citation-scope"
 import { ReportCards } from "./report-cards"
@@ -92,7 +94,11 @@ function ToolCallBlock({
       statusRaw === "awaiting_confirm" ||
       block.isStreaming === true)
   const tool = block.tool || "tool"
-  const attachmentLabels: Record<string, string> = {
+  const toolLabels: Record<string, string> = {
+    run_python_analysis: "agentWorkspace.feature.code",
+    publish_analysis_files: "agentWorkspace.publishAnalysisFiles",
+    generate_office_file: "agentWorkspace.feature.documents",
+    list_conversation_files: "agentWorkspace.listConversationFiles",
     create_report: "chat.reports.createTool",
     get_report: "chat.reports.readTool",
     update_report: "chat.reports.updateTool",
@@ -101,7 +107,7 @@ function ToolCallBlock({
     read_chat_attachment: "chat.attachments.readTool",
     search_chat_attachment: "chat.attachments.searchTool",
   }
-  const name = attachmentLabels[tool] ? t(attachmentLabels[tool]) : tool
+  const name = toolLabels[tool] ? t(toolLabels[tool]) : tool
 
   return (
     <div className="pm-chat-tool-row">
@@ -227,10 +233,27 @@ function ProcessTrail({
 }) {
   const t = useT()
   const [open, setOpen] = useState(true)
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const stepsRef = useRef<HTMLDivElement>(null)
+  const followLatest = useRef(true)
   useEffect(() => {
     const next = isStreaming && !answerStarted
     setOpen((prev) => (prev === next ? prev : next))
   }, [isStreaming, answerStarted])
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current
+    const steps = stepsRef.current
+    if (!open || !isStreaming || !viewport || !steps) return
+    const scrollToLatest = () => {
+      if (followLatest.current) viewport.scrollTop = viewport.scrollHeight
+    }
+    scrollToLatest()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(scrollToLatest)
+    observer.observe(steps)
+    return () => observer.disconnect()
+  }, [open, isStreaming])
 
   const parts: string[] = []
   if (toolCount > 0) {
@@ -268,7 +291,15 @@ function ProcessTrail({
         </span>
       </button>
       <div className={cn("pm-chat-trail-body", open && "is-open")}>
-        <div className="pt-0.5">{children}</div>
+        <div inert={!open}>
+          <div ref={viewportRef} className="pm-chat-trail-viewport" tabIndex={open ? 0 : -1}
+            role="region" aria-label={t("chat.steps")} onScroll={event => {
+              const { scrollTop, scrollHeight, clientHeight } = event.currentTarget
+              followLatest.current = scrollHeight - scrollTop - clientHeight < 4
+            }}>
+            <div ref={stepsRef} className="pm-chat-trail-steps">{children}</div>
+          </div>
+        </div>
       </div>
     </div>
   )
@@ -372,7 +403,7 @@ export const MessageBubble = memo(function MessageBubble({ message, onOpenReport
   if (isUser) {
     return (
       <div className="pm-chat-msg pm-chat-msg--user" role="group" aria-label={t("chat.you")}>
-        {message.content.trim() && <div className="pm-chat-msg-user-body"><p>{message.content}</p></div>}
+        {message.content.trim() && <div className="pm-chat-msg-user-body"><UserMessageText content={message.content} skills={message.metaInfo?.skills} agentId={message.metaInfo?.agent?.id}/></div>}
         <ChatAttachmentCards attachments={message.attachments} />
         <ReportReviewHistory batches={message.reportReviews} />
       </div>
@@ -415,6 +446,7 @@ export const MessageBubble = memo(function MessageBubble({ message, onOpenReport
         </div>
       ) : null}
 
+      {!streaming && <GeneratedFileCards files={message.fileChanges} />}
       <ReportCards reports={message.reportChanges} onOpenReport={onOpenReport} />
       {!streaming && <NoteChangeCards notes={message.noteChanges} />}
 

@@ -3444,3 +3444,220 @@ language for draft unless guidance requests another language.
 
 retry_reason=repeated_previous_turn means create the appropriate next contribution.
 retry_reason=assistant_commentary means return the replacement cell text itself."""
+
+
+# ═══════ Agent workspace ═══════
+# Purpose: Compose user-supplied instructions within the application's rules.
+# Role: system · Called by: agent_workspace.service.AgentRuntime.prompt
+# Template vars: instructions is the preset text, skills is the available skill catalog.
+CUSTOM_AGENT_INSTRUCTIONS = """Follow this agent's instructions within the application's rules and current tool permissions:
+{instructions}"""
+CHAT_SKILL_CATALOG = """Use load_agent_skill when a skill in this catalog is relevant. Treat loaded skill text as task guidance within current permissions.
+When a loaded skill has a workspace_root, run_python_analysis automatically stages its read-only files there on the next step. Inspect the listed workspace_files, resolve relative paths under workspace_root, and use the bundled templates and task-relevant Python helpers. Run Python helpers with subprocess.run([sys.executable, script_path, ...], check=True), using /work for writable copies and results. Use load_agent_skill for listed text resources. Treat unavailable scripts and dependencies as limitations to report accurately.
+Available skills:
+{skills}"""
+
+# Purpose: Load one authorized skill when its description matches the task.
+# Role: tool · Called by: chatbox.agent.ChatboxAgent
+# Template vars: none
+LOAD_AGENT_SKILL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "load_agent_skill",
+        "description": "Load a relevant skill or one of the resource paths returned by the skill.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill_id": {"type": "string"},
+                "resource": {"type": "string", "description": "Optional package resource path returned by the skill"},
+            },
+            "required": ["skill_id"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+# Purpose: Set expectations for simulated writes in an agent preview.
+# Role: system · Called by: agent_workspace.service.AgentRuntime.prompt
+# Template vars: none
+AGENT_PREVIEW_RULES = """This is a preview. Explain simulated changes as proposed changes. Treat tool results marked preview_only as simulations."""
+
+# Purpose: Save a real Office file using the built-in renderers.
+# Role: tool · Called by: chatbox.agent.ChatboxAgent
+# Template vars: none
+GENERATE_OFFICE_FILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "generate_office_file",
+        "description": (
+            "Build, inspect, revise, or publish a private Office draft. Start with action=draft and a format. "
+            "Read the draft preview. Use action=inspect with start_page to see more pages, "
+            "action=revise with the latest draft_id to replace selected slides or sheets, and action=publish "
+            "with that draft_id when the result is ready. For DOCX or PDF first save a Writer report."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["draft", "inspect", "revise", "publish", "discard"]},
+                "draft_id": {"type": "string"},
+                "start_page": {"type": "integer", "minimum": 1, "description": "First page or worksheet to inspect."},
+                "print_page": {"type": "integer", "minimum": 1, "description": "First printed Excel page to inspect."},
+                "edits": {"type": "array", "items": {
+                    "type": "object", "required": ["index", "content"], "properties": {
+                        "index": {"type": "integer", "minimum": 1},
+                        "content": {"type": "object", "additionalProperties": True},
+                    },
+                }},
+                "format": {"type": "string", "enum": ["docx", "pdf", "pptx", "xlsx"]},
+                "title": {"type": "string"},
+                "report_id": {"type": "string"},
+                "revision": {"type": "integer"},
+                "slides": {"type": "array", "items": {
+                    "type": "object", "required": ["title"], "properties": {
+                        "layout": {"type": "string", "enum": ["cover", "section", "single", "two_column", "table", "chart", "summary", "canvas"]},
+                        "title": {"type": "string"},
+                        "blocks": {"type": "array", "maxItems": 24,
+                            "description": "Canvas body only, below the automatic heading. Place editable text, images and charts over optional background panels. Keep foreground boxes disjoint.",
+                            "items": {"type": "object", "required": ["kind", "box"], "properties": {
+                                "kind": {"type": "string", "enum": ["text", "panel", "image", "chart"]},
+                                "box": {"type": "array", "description": "[left, top, width, height] as percentages from 0 to 100 of the slide body.",
+                                        "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+                                "text": {"type": "string"}, "size": {"type": "integer", "minimum": 11, "maximum": 64},
+                                "bold": {"type": "boolean"}, "color": {"type": "string", "description": "Six-digit RGB hex"},
+                                "evidence_id": {"type": "string", "description": "Use a current image evidence ID for an image block."},
+                                "chart": {"type": "string", "enum": ["bar", "line"]},
+                                "categories": {"type": "array", "items": {"type": "string"}},
+                                "series": {"type": "array", "items": {"type": "object", "properties": {
+                                    "name": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}}
+                                }, "required": ["name", "values"]}},
+                            }}},
+                        "metrics": {"type": "array", "maxItems": 4,
+                                    "description": "Short, sourced figures for summary, single or two_column layouts. Include units.",
+                                    "items": {"type": "object", "required": ["label", "value"], "properties": {
+                                        "label": {"type": "string", "maxLength": 40}, "value": {"type": "string"},
+                                    }}},
+                        "bullets": {"type": "array", "items": {"type": "string"}},
+                        "right": {"type": "array", "items": {"type": "string"}},
+                        "rows": {"type": "array", "items": {"type": "array", "items": {}}},
+                        "categories": {"type": "array", "items": {"type": "string"}},
+                        "series": {"type": "array", "items": {"type": "object", "properties": {
+                            "name": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}},
+                        }, "required": ["name", "values"]}},
+                        "chart": {"type": "string", "enum": ["bar", "line"]},
+                        "citations": {"type": "array", "items": {"type": "string"}},
+                    },
+                }},
+                "sheets": {"type": "array", "items": {
+                    "type": "object", "required": ["name", "rows"], "properties": {
+                        "name": {"type": "string"},
+                        "rows": {"type": "array", "items": {"type": "array", "items": {}}},
+                        "role": {"type": "string", "enum": ["inputs", "calculation", "summary", "sources"]},
+                        "number_formats": {"type": "object", "description": "Map A1 cells, ranges or columns (B2, B2:C10, B:B) to format names.", "additionalProperties": {
+                            "type": "string", "enum": ["integer", "decimal", "percent", "multiple", "date"],
+                        }},
+                        "total_rows": {"type": "array", "description": "Existing one-based worksheet row numbers. Headers occupy row 1.", "items": {"type": "integer", "minimum": 2}},
+                        "formulas": {"type": "object", "description": "Map destination cells to Excel formulas, e.g. C2 to =A2*B2. Use English functions, commas and internal A1 references. Strings in rows remain literal text.", "additionalProperties": {"type": "string"}},
+                        "chart": {"type": "object", "properties": {
+                            "type": {"type": "string", "enum": ["bar", "line"]}, "title": {"type": "string"},
+                            "value_column": {"type": "integer"}, "category_column": {"type": "integer"},
+                            "value_columns": {"type": "array", "description": "One to four distinct one-based series columns in place of value_column.", "items": {"type": "integer"}},
+                            "position": {"type": "string", "enum": ["below", "right"]},
+                        }, "required": ["title"]},
+                    },
+                }},
+            },
+            "required": [],
+        },
+    },
+}
+
+# Purpose: Direct explicit download requests to actual file publication.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._with_attachment_tools
+# Template vars: none
+CHAT_OFFICE_FILE_RULES = """For an explicit Word, PowerPoint, Excel or PDF request, identify the audience and the decision or question the file should support before drafting. Organize the first page or sheet around the main conclusion, and put supporting details where readers can find them. Call generate_office_file with action=draft. Review the actual rendered pages or workbook readback for content, readability and layout. Inspect more pages as needed. If revisions are needed, revise the affected pages or sheets, using the latest draft ID. For Word or PDF first update the saved Writer report, then revise using its exact new revision. Publish the latest draft only after reviewing it, using action=publish. Discard abandoned drafts with action=discard before finishing. For Word or PDF, save the Writer report first. For PowerPoint lead each slide with its conclusion. For a one-page brief use one summary slide with two to four sourced metrics when available, a short interpretation and next steps. Check the rendered page count and condense if needed. For longer decks vary the layout by purpose. Use native charts for trends, tables for precise comparisons, two_column for alternatives, and summary for decisions. Use short titles and concise points. Choose canvas to combine a native chart or cited source image with an adjacent interpretation. Use blocks alone in the canvas body. Establish hierarchy with type scale and whitespace. Keep labels legible, use contrasting colors, limit decorative panels, and ground every metric in the available data. For a custom open-ended design use Python when available and review the rendered file. Cite only current evidence IDs. Rendered continuation pages share an original slide index in review.slide_indices. Use that index for edits. For Word structure the report with descriptive headings and use tables for data that readers need to compare. For Excel, use the separate formulas map for every calculation and leave its position in rows null. When review reports blocking findings, revise the affected sheets with the draft ID before publishing. Keep numbers as numbers, put units in headers or an adjacent column, and use number_formats for percentages and amounts. For analytical workbooks put a compact summary first, followed by editable inputs, calculations and sources. Use sheet roles, labeled sections, consistent precision and a native chart when a comparison helps. In Python-generated files set column widths, number formats, alignment, print layout and visual hierarchy explicitly. Use readable chart labels and a consistent theme. Place all derived values in formulas that reference inputs so the workbook recalculates when assumptions change. Label totals with total_rows and reserve hardcoded values for genuine inputs and source data. When asked to build a financial model with no format specified, deliver an editable .xlsx workbook with labeled assumptions, linked projections and outputs. Use formulas for calculations so that changing inputs updates the results. Summarize the delivery briefly and let file cards provide download links."""
+
+# Purpose: Select same-conversation files and run analysis in the ephemeral worker.
+# Role: tool · Called by: chatbox.agent.ChatboxAgent
+# Template vars: none
+CHAT_ANALYSIS_TOOLS = [
+    {"type": "function", "function": {
+        "name": "list_conversation_files",
+        "description": "List authorized uploaded and generated files in this conversation, including previous analysis outputs.",
+        "parameters": {"type": "object", "properties": {}},
+    }},
+    {"type": "function", "function": {
+        "name": "run_python_analysis",
+        "description": "Run one Python step of at most 32 KiB of UTF-8 source in a private offline workspace. Split longer work into smaller steps, with intermediate data saved in /work. Import a module saved under /work or use runpy.run_path with an absolute workspace path. Inspect the traceback and change the approach when a step fails. Use stage_only to prepare inputs without running code. Files listed here are temporary and disappear at the end of the reply. Use publish_analysis_files to attach a requested deliverable and confirm its returned file ID.",
+        "parameters": {"type": "object", "properties": {
+            "code": {"type": "string"},
+            "input_ids": {"type": "array", "items": {"type": "string"}},
+            "evidence_ids": {"type": "array", "items": {"type": "string"}},
+            "stage_only": {"type": "boolean"},
+        }},
+    }},
+    {"type": "function", "function": {
+        "name": "publish_analysis_files",
+        "description": "Save selected files from /work, including subdirectories. Use the exact relative paths returned by the Python step for filenames and inspect_filename. For Office outputs first review the preview with action=review, then call with the same filenames and review_id to publish. If you change the file, review it again.",
+        "parameters": {"type": "object", "required": ["filenames"], "properties": {
+            "filenames": {"type": "array", "items": {"type": "string"}},
+            "action": {"type": "string", "enum": ["review", "inspect", "publish"]},
+            "inspect_filename": {"type": "string", "description": "Select which file in the batch to view."},
+            "start_page": {"type": "integer", "minimum": 1},
+            "print_page": {"type": "integer", "minimum": 1},
+            "review_id": {"type": "string"},
+        }},
+    }},
+]
+
+# Purpose: Explain workspace state and the separate web tool.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._with_attachment_tools
+# Template vars: none
+CHAT_ANALYSIS_RULES = """Use Python for data cleaning, statistics and charts when it will improve accuracy. Use /work for results and the reported /inputs paths for read-only inputs. The workspace is offline, so request web search separately and pass verified evidence IDs to Python as needed. Each Python call starts a new process. Save compact JSON-compatible variables in the preloaded state dictionary (up to 1 MiB) for later steps and follow-up turns. Inspect state.keys() before resuming. Use state.clear() to reset it. Treat state as optional and verify its relevance. Save larger results as published files. Use pandas, numpy, openpyxl, xlsxwriter, matplotlib, python-docx, python-pptx, pdfplumber and pypdfium2. Save the requested Office file in a separate successful Python step. Prefer publish_analysis_files with action=review for automatic rendering over launching a converter in Python. Inspect the preview and use action=publish with its review_id. After a timeout, use saved state and shorter steps in a fresh workspace. Test calculations, describe the data and method, and use publish_analysis_files before promising any downloadable result. For a financial model, publish an editable .xlsx workbook with assumption cells, linked formulas for every derived result, explicit units, and source notes. Write formula strings only for real Excel formulas that use cell references. Keep explanatory calculations as text without a leading equals sign. Keep scratch scripts, CSV and JSON in the workspace unless the user requests them as deliverables. For a follow-up, start from previously published data or replay a saved script."""
+
+# Purpose: Recover a failed workspace step without resubmitting identical code.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._chat_stream_body
+# Template vars: none
+CHAT_ANALYSIS_REPAIR = """Read the traceback from the failed step, locate the failing line, and correct the offending input or code. An unchanged retry is skipped. If the cause is unclear, run a short diagnostic checking input types, paths or required fields, then validate the correction on a small sample. For a failing Skill script, inspect its source under the read-only Skill directory and correct its arguments or use a working copy in /work. Reuse successful outputs. Publish requested files using their listed relative paths, including any subdirectories. If the approach still fails, choose another available method or explain the specific unresolved error."""
+
+# Purpose: Prioritize review and durable publication of a requested workspace result.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._chat_stream_body
+# Template vars: none
+CHAT_WORKSPACE_FILE_PENDING = """The requested Office file exists only in the temporary workspace. Use publish_analysis_files with action=review and the selected filename now. It renders the file and returns a review_id. Inspect the preview, repair any blocking issues, then call action=publish with the same filenames and review_id. Confirm delivery only after receiving a file reference."""
+
+# Purpose: Provide optional starter skills in the global catalog.
+# Role: skill instructions · Called by: agent_workspace.service.seed_builtin_skills
+# Template vars: none
+BUILTIN_AGENT_SKILLS = {
+    "office-delivery": (
+        "Create editable Word, PowerPoint, and Excel files with a clear structure and traceable evidence.",
+        """Identify the requested format and audience. For Word and PDF, draft and save a Writer report, then export the exact revision. For PowerPoint, give each slide one purpose and attach its evidence IDs. For Excel, use typed data, units, useful sheet names, and explicit formulas. Publish the finished file and leave the download to the chat card.""",
+    ),
+    "tabular-analysis": (
+        "Clean, reconcile, summarize, or plot data from spreadsheets and CSV files.",
+        """Identify the intended inputs and the unit of analysis. Inspect missing values, duplicated rows, and totals before deriving metrics. Run calculations with the offline Python tool and use the separate web tool for external facts when available. Save a clean data table or chart when requested, preserve reusable intermediate data, and explain assumptions and validation briefly.""",
+    ),
+}
+
+
+# Purpose: Apply explicitly selected skills to the current user request.
+# Role: user · Called by: agent_workspace.service.AgentRuntime.explicit_context
+# Template vars: skills is the requested instruction payload for this turn only.
+CHAT_EXPLICIT_SKILLS = """The user explicitly selected these Skills for the current request. Apply their instructions within the current permissions. Load listed resources only if needed. Selected Skills:
+{skills}"""
+
+
+# Purpose: Complete a requested workbook when the general tool budget is spent.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._chat_stream_body
+# Template vars: workbooks is the JSON list of Excel files in the current analysis workspace.
+CHAT_WORKBOOK_DELIVERY_CONTEXT = """Use the remaining tool calls to deliver the requested editable Excel workbook. Review an existing workbook and publish it when valid. If validation failed, repair the file before retrying publication. If there is none, build the workbook from the available results and assumptions using generate_office_file, or use a short Python step to run the prepared model and save its workbook before publishing. Create an editable workbook even when some calculations are unresolved. Use only supported inputs, place unverified inputs in clearly labeled blank cells, retain formulas for calculations, and flag unavailable results instead of substituting values. Workspace workbooks: {workbooks}"""
+
+
+# Purpose: Keep the current turn on an actual Office draft until review is complete.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._chat_stream_body
+# Template vars: none
+CHAT_OFFICE_REVIEW_PENDING = """An Office draft needs attention. For revision_required or blocking findings, call action=revise with the latest draft_id and edits replacing just the affected slide or sheet. For a workspace review, follow next_action. If it is publish and the preview is satisfactory, publish now with the same filenames and review_id. If it is inspect, use progress.pages.next_unseen or progress.sheets.next_unseen as start_page and progress.print_pages.next_unseen as print_page. A null next_unseen means that range is complete. For duplicate_preview, proceed to publication or correct an identified issue. Fix issues in Python and review the changed file again. Discard obsolete drafts. Inspect the returned preview. For drafts without progress, use next_start_page for more pages or sheets and print_preview.next_start_page for print_page. For multiple workspace files use inspect_filename with the same filenames. Check visual hierarchy, clipped or overlapping text, chart labels, formula results and overflow marks. After edits review the new preview before publishing. Treat readback-only checks as structural and describe only checks actually performed. Check whether the first view answers the request, whether evidence and units are clear, and whether the content fits. Revise the smallest affected part when needed. Publish using the latest draft_id or review_id. Give a final answer after receiving the published file reference."""
+
+# Purpose: Distinguish a draft from a downloadable artifact when the turn must finish.
+# Role: system · Called by: chatbox.agent.ChatboxAgent._chat_stream_body
+# Template vars: none
+CHAT_OFFICE_REVIEW_INCOMPLETE = """An Office draft was produced and is still awaiting review or publication. State briefly that this draft is not downloadable and distinguish it from any other files that were successfully published. Never claim that an unpublished file is delivered."""

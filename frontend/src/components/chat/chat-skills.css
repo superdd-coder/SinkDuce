@@ -1,0 +1,24 @@
+.sd-chat-skill-link {
+  font-weight: var(--type-weight-medium);
+  color: #137650;
+  overflow-wrap: anywhere;
+  text-align: start;
+  cursor: pointer;
+  text-underline-offset: 3px;
+}
+.dark .sd-chat-skill-link { color: #7bd9ab; }
+.pm-chat-msg-user-body .sd-chat-skill-link { color: #a0f2bf; }
+.dark .pm-chat-msg-user-body .sd-chat-skill-link { color: #064628; }
+[data-accent-theme="black"]:not(.dark) .pm-chat-msg-user-body .sd-chat-skill-link { color: #137650; }
+.dark[data-accent-theme="black"] .pm-chat-msg-user-body .sd-chat-skill-link { color: #7bd9ab; }
+.sd-chat-skill-link:is(:hover,:focus-visible) { text-decoration: underline; }
+.sd-chat-skill-draft { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 0 4px 3px; font: var(--type-ui); }
+.sd-chat-skill-draft > span { display: inline-flex; align-items: center; min-width: 0; }
+.sd-chat-skill-dialog { max-height: 88dvh; grid-template-rows: auto minmax(0, 1fr) auto; }
+.sd-chat-skill-dialog [data-slot="dialog-description"] { max-height: 18dvh; overflow: auto; }
+.sd-chat-skill-scope { font: var(--type-meta); color: var(--sd-muted); }
+.sd-chat-skill-detail { font: var(--type-ui); min-width: 0; max-height: 46dvh; overflow: auto; overflow-wrap: anywhere; }
+.sd-chat-skill-detail p { margin-block: 12px; white-space: pre-wrap; }
+.sd-chat-skill-detail summary { cursor: pointer; font: var(--type-label); }
+.pm-menu.sd-chat-skill-menu { width: min(420px, 92vw); max-height: min(322px, var(--pm-menu-viewport-max, 50dvh)) !important; }
+.sd-chat-skill-menu .sd-chat-skill-row { display: grid; min-width: 0; flex: 1; text-align: start; }

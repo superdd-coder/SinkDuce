@@ -34,6 +34,7 @@ class SessionMessageRequest(BaseModel):
     thinking: bool = True
     collections: list[str] | None = None
     mode: str = "agentic"  # "agentic" | "direct"
+    agent_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     provider_id: str | None = None  # temporary override for this message
     model: str | None = None        # temporary override for this message
     # Chat-UI switch (default off). Requires Tavily API key in Settings.
@@ -463,7 +464,9 @@ async def send_message(session_id: str, body: SessionMessageRequest = Body(...))
             a = attachments.get(session_id, aid)
             if a is None or a.status != "ready":
                 raise ValueError("All attachments must belong to this session and be ready")
-    except ValueError as exc:
+            from src.chat_outputs.service import output_sources
+            output_sources(a)
+    except (ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
     review_requests = [r.model_dump() for r in body.report_reviews]
     if review_requests:
@@ -479,12 +482,45 @@ async def send_message(session_id: str, body: SessionMessageRequest = Body(...))
     if agent is None:
         raise HTTPException(503, "Chat agent not initialized — enable Function Calling on an LLM model in Settings")
 
+    from copy import copy
+    from src.agent_workspace.service import AgentRuntime, resolve_provider, workspace_store
+    from src.identity import get_actor
+
+    if body.provider_id and body.model:
+        agent = copy(agent)
+    workspace = workspace_store()
+    actor = get_actor()
+    preset = None
+    if body.agent_id:
+        if body.provider_id or body.model or session_id.startswith(("quick_", "meeting_", "group_")):
+            raise HTTPException(422, "Select either an agent or a model in a standard chat")
+        preset = workspace.get_agent(actor, body.agent_id)
+        if preset is None:
+            raise HTTPException(404, "Agent is unavailable. Select another option.")
+        agent = copy(agent)
+        try:
+            agent._llm = resolve_provider(preset)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    runtime = AgentRuntime(workspace, actor, preset)
+    try:
+        runtime.resolve_requested(body.content)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if workspace.path.is_file():
+        if not body.agent_id and not (body.provider_id and body.model):
+            agent = copy(agent)
+        agent.workspace_runtime = runtime
+    if review_requests and not runtime.allows("revise_report"):
+        raise HTTPException(403, "This agent cannot revise reports")
+
     # 这套配置跟着会话走：重新打开该会话时恢复。整套替换（删掉的项不该残留）。
     # 请求体里是 web_search_enabled，存进会话统一叫 web_search。
     store.update_session(
         session_id,
         config={
             "provider_id": body.provider_id,
+            **({"agent_id": body.agent_id} if body.agent_id else {}),
             "model": body.model,
             "web_search": body.web_search_enabled,
             "thinking": body.thinking,

@@ -54,7 +54,7 @@ export function CitationText({ source, streaming = false }: { source: string; st
 export function CitationLink({ id, children }: { id: string; children: ReactNode }) {
   const { records, open, numbers } = useCitations()
   const record = records.find((e) => e.id === id)
-  if (!record) return <span className="pm-citation-missing">?</span>
+  if (!record) return null
   const number = numbers.get(id) || children
   return <button type="button" className="pm-citation" title={record.title} aria-label={`${number} · ${record.title}`}
     onClick={(event) => { event.stopPropagation(); open(record) }}>{number}</button>

@@ -30,7 +30,7 @@ export function citationMarkdown(source: string, evidence: Evidence[], streaming
   const valid = new Set(evidence.map((e) => e.id))
   const numbers = new Map(citationOrder(source).filter((id) => valid.has(id)).map((id, index) => [id, index + 1]))
   let result = source.replace(markers, (text, id: string | undefined) => id !== undefined
-    ? valid.has(id) ? `[${numbers.get(id)}](#evidence-${id})` : "〔?〕"
+    ? valid.has(id) ? `[${numbers.get(id)}](#evidence-${id})` : ""
     : text)
   if (streaming) result = result.replace(/\[(?:c(?:i(?:t(?:e(?::[A-Za-z0-9_-]*)?)?)?)?)?$/, "")
   return result

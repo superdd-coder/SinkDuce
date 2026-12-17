@@ -1,10 +1,11 @@
+import type { GeneratedFile } from "@/lib/generated-files"
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react"
 import { ArrowUpRight, ChevronDown, FileOutput, LibraryBig, Loader2 } from "lucide-react"
 import { getChatAttachments, getChatReports, type ChatAttachment, type Evidence, type ReportReference } from "@/api/client"
 import { Popover } from "@/components/ui/popover"
 import { useAppStore } from "@/stores/app-store"
 import { useT } from "@/i18n/use-t"
-import { mergeReportChanges } from "@/lib/chat-reports"
+import { mergeGeneratedFiles, mergeReportChanges } from "@/lib/chat-reports"
 import { chatAttachmentLabel, type ChatAttachmentDraft } from "@/lib/chat-attachments"
 import { conversationSources, type AssetMessage, type UploadedAsset, type RetrievedAsset } from "@/lib/conversation-assets"
 import { ChatAttachmentPreview } from "./chat-attachment-preview"
@@ -33,11 +34,12 @@ export function ConversationAssets({ sessionId, refreshKey, messages, onOpenRepo
   const [listing, setListing] = useState<{ sid: string; reports: ReportReference[]; files: ChatAttachment[]; failed: boolean } | null>(null)
   const [openSession, setOpenSession] = useState<string | null>(null)
   const [retrievedSession, setRetrievedSession] = useState<string | null>(null)
-  const [selected, setSelected] = useState<ChatAttachment | null>(null)
+  const [selected, setSelected] = useState<Pick<ChatAttachment, "id" | "session_id" | "filename" | "size" | "generated"> | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [maxHeight, setMaxHeight] = useState<number | undefined>(undefined)
   const open = !!sessionId && openSession === sessionId
   const current = listing?.sid === sessionId ? listing : null
+  const streaming = messages.some(message => message.isStreaming)
   const { uploads, retrieved } = conversationSources(sessionId || "", messages, current?.files || [], drafts)
   const outputs = mergeReportChanges(current?.reports, messages.flatMap((message) => message.reportChanges || []))
     .filter((report) => report.session_id === sessionId).sort((a, b) => b.updated_at.localeCompare(a.updated_at))
@@ -52,7 +54,7 @@ export function ConversationAssets({ sessionId, refreshKey, messages, onOpenRepo
         failed: reports.status === "rejected" || files.status === "rejected" }))
     })
     return () => { cancelled = true }
-  }, [sessionId, refreshKey, attempt, historyEpoch])
+  }, [sessionId, refreshKey, attempt, historyEpoch, streaming])
 
   useEffect(() => {
     const stage = trigger.current?.closest(".pm-chat-stage, .pm-qc-panel")
@@ -68,9 +70,17 @@ export function ConversationAssets({ sessionId, refreshKey, messages, onOpenRepo
     trigger.current?.focus({ preventScroll: true })
   }
   const sourceCount = uploads.length + retrieved.length
+  const files = mergeGeneratedFiles(
+    streaming ? [] : current?.files.filter(file => {
+      const provenance = file.generated?.provenance as { internal?: boolean } | undefined
+      return file.generated && !provenance?.internal
+    }) || [],
+    messages.flatMap(message => !message.isStreaming ? message.fileChanges || [] : []),
+  ).filter(file => file.session_id === sessionId)
+  const outputCount = outputs.length + files.length
   const outputLabel = t("chat.assets.output")
   const sourcesLabel = t("chat.assets.sources")
-  const triggerLabel = `${outputLabel} ${outputs.length} · ${sourcesLabel} ${sourceCount}`
+  const triggerLabel = `${outputLabel} ${outputCount} · ${sourcesLabel} ${sourceCount}`
   const opensBelow = placement === "below"
   return <CitationScope key={sessionId} sessionId={sessionId} citations={retrieved.map((row) => row.evidence)} onOpenMeeting={onOpenMeeting}>
     <div ref={anchor} className="pm-assets-anchor" style={{ "--pm-assets-inset": `${ASSETS_INSET}px` } as CSSProperties}>
@@ -81,9 +91,9 @@ export function ConversationAssets({ sessionId, refreshKey, messages, onOpenRepo
         <Popover.Trigger ref={trigger} className="pm-assets-trigger"
           aria-label={triggerLabel} title={opensBelow ? triggerLabel : undefined} aria-expanded={open}>
           <span className="pm-assets-counts">
-            <span data-output-count={outputs.length}>
+            <span data-output-count={outputCount}>
               {opensBelow && <FileOutput className="pm-assets-count-icon" size={14} aria-hidden="true" />}
-              <span className="pm-assets-count-label">{outputLabel}</span><b>{outputs.length}</b>
+              <span className="pm-assets-count-label">{outputLabel}</span><b>{outputCount}</b>
             </span>
             <span data-source-count={sourceCount}>
               {opensBelow && <LibraryBig className="pm-assets-count-icon" size={14} aria-hidden="true" />}
@@ -104,9 +114,10 @@ export function ConversationAssets({ sessionId, refreshKey, messages, onOpenRepo
               <Popover.Title id={labelId} className="sr-only">{t("chat.assets.title")}</Popover.Title>
               <div className="pm-assets-content">
                 <div className="pm-assets-body">
-                  <ConversationAssetsPanel outputs={outputs} uploads={uploads} retrieved={retrieved}
+                  <ConversationAssetsPanel files={files} outputs={outputs} uploads={uploads} retrieved={retrieved}
                     retrievedOpen={retrievedSession === sessionId} onToggleRetrieved={() => setRetrievedSession((value) => value === sessionId ? null : sessionId)}
                     onOutput={(report) => { closeForPreview(); onOpenReport(report) }}
+                    onFile={(file) => { closeForPreview(); setSelected({ ...file, generated: {} }) }}
                     onUpload={(file) => { closeForPreview(); setSelected(file) }} onSource={closeForPreview} />
                   {!current && <div className="pm-assets-status" role="status"><Loader2 className="size-3.5 animate-spin" /></div>}
                   {current?.failed && <button type="button" className="pm-assets-retry" onClick={() => setAttempt((value) => value + 1)}>{t("chat.assets.retry")}</button>}
@@ -122,9 +133,10 @@ export function ConversationAssets({ sessionId, refreshKey, messages, onOpenRepo
 }
 
 /** Lists scroll independently so the bottom retrieval control stays reachable. */
-export function ConversationAssetsPanel({ outputs, uploads, retrieved, retrievedOpen, onToggleRetrieved, onOutput, onUpload, onSource }: {
-  outputs: ReportReference[]; uploads: UploadedAsset[]; retrieved: RetrievedAsset[]; retrievedOpen: boolean
-  onToggleRetrieved: () => void; onOutput: (report: ReportReference) => void; onUpload: (file: ChatAttachment) => void; onSource: () => void
+export function ConversationAssetsPanel({ files, outputs, uploads, retrieved, retrievedOpen, onToggleRetrieved, onOutput, onFile, onUpload, onSource }: {
+  files?: GeneratedFile[]; outputs: ReportReference[]; uploads: UploadedAsset[]; retrieved: RetrievedAsset[]; retrievedOpen: boolean
+  onToggleRetrieved: () => void; onOutput: (report: ReportReference) => void; onFile?: (file: GeneratedFile) => void;
+  onUpload: (file: ChatAttachment) => void; onSource: () => void
 }) {
   const t = useT()
   const locale = useAppStore(state=>state.locale)
@@ -139,7 +151,14 @@ export function ConversationAssetsPanel({ outputs, uploads, retrieved, retrieved
             <span className="pm-assets-row-meta"><span>{t('chat.reports.report')}</span>{documentDate(report.updated_at,locale)&&<><span className="pm-artifact-meta-dot" aria-hidden="true"/><time dateTime={report.updated_at}>{documentDate(report.updated_at,locale)}</time></>}</span></span>
           <ArrowUpRight className="pm-assets-row-arrow" size={14} aria-hidden="true"/>
         </button>)}
-        {!outputs.length && <span className="pm-assets-empty">{t("chat.assets.noOutput")}</span>}
+        {files?.map(file => <button type="button" className="pm-assets-row" data-output="true"
+          key={file.id} title={file.filename} onClick={() => onFile?.(file)}>
+          <DocumentMark filename={file.filename} />
+          <span className="pm-assets-row-body"><span className="pm-assets-row-title">{file.filename}</span>
+            <span className="pm-assets-row-meta">{documentLabel(file.filename)}</span></span>
+          <ArrowUpRight className="pm-assets-row-arrow" size={14} aria-hidden="true" />
+        </button>)}
+        {!outputs.length && !files?.length && <span className="pm-assets-empty">{t("chat.assets.noOutput")}</span>}
       </div>
     </section>
     <section className="pm-assets-section pm-assets-uploads">

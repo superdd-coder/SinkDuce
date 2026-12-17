@@ -407,6 +407,8 @@ class TranscriptionProviderConfig(BaseModel):
     # --- Optional: custom language hints for this provider ---
     # Each entry: {"code": "zh", "label": "中文"}
     language_hints_config: list[dict] | None = None
+    # Only forwarded for ASR protocols supporting dialect preservation.
+    keep_dialect: bool = False
 
 
 class TranscriptionConfig(BaseModel):
@@ -506,6 +508,7 @@ class AppConfig(BaseModel):
     enrichment: EnrichmentConfig = EnrichmentConfig()
     visual_model_id: str | None = None
     default_chat_model: str | None = None
+    agent_disabled_tool_ids: list[str] = Field(default_factory=list, max_length=200)
     locale: Literal["en", "zh-CN"] = "en"
     # 远程模式：桌面壳重启后不启动重后端（Qdrant/模型/任务队列），只跑瘦壳
     # （src/remote_shell）作为已配对远端盒子的入口。只经 API 修改；壳启动时读。

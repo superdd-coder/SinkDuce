@@ -5,6 +5,7 @@ import type { ReportComment } from "@/lib/report-review"
 export interface ChatTurn {
   id: string
   content: string
+  skills?: { id: string; name: string }[]
   attachments: ChatAttachment[]
   comments: ReportComment[]
   config: SessionConfig

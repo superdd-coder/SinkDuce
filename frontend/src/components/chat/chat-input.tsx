@@ -1,18 +1,21 @@
 import { useReportReview } from "@/hooks/use-report-review"
 import { canSendReview } from "@/lib/report-review"
 import { ReportReviewChip } from "./report-review-chip"
-import { useState, useRef, useEffect, type KeyboardEvent } from "react"
+import { useState, useRef, useEffect, useId, type KeyboardEvent } from "react"
+import { discoverChatSkills, listAgentPresets, type AgentPreset, type DiscoverableSkill } from "@/api/client"
 import { useShallow } from "zustand/react/shallow"
-import { ArrowUp, ChevronDown, ChevronRight, Cpu, Globe, ListOrdered, Play, Square, X } from "lucide-react"
+import { ArrowUp, BookOpen, ChevronDown, ChevronRight, Cpu, Globe, ListOrdered, Play, Square, X } from "lucide-react"
 import { useAppStore } from "@/stores/app-store"
 import { useStreamChat } from "@/hooks/use-stream"
 import { useChatAttachments } from "@/hooks/use-chat-attachments"
 import { ChatAttachmentDrafts, ChatAttachmentPicker } from "./chat-attachments"
 import { Button } from "@/components/ui/button"
-import { SoftMenu, MenuItem, MenuCheck } from "@/components/ui/menu"
+import { SoftMenu, MenuItem, MenuCheck, MenuItemDescription, MenuItemTitle } from "@/components/ui/menu"
 import { MultiSelectMenu } from "@/components/ui/multi-select-menu"
 import { cn } from "@/lib/utils"
-import { createImeEnterGuard } from "@/lib/ime"
+import { ChatSkillLink } from "./chat-skill-link"
+import { insertSkill, skillMessage, skillOptions, slashAt, splitSkillMessage, type SlashToken } from "@/lib/chat-skill-commands"
+import { createImeEnterGuard, isImeComposing } from "@/lib/ime"
 import { chatModelLabel } from "@/lib/chat-model-label"
 import { reservedChatInputs } from "@/lib/chat-queue"
 import { useT } from "@/i18n/use-t"
@@ -46,9 +49,33 @@ function providerChatModels(p: {
 }
 
 export function ChatInput() {
+  const activeAgentId = useAppStore((state) => state.activeAgentId)
+  const setActiveAgentId = useAppStore((state) => state.setActiveAgentId)
+  const [agents, setAgents] = useState<AgentPreset[] | null>(null)
   const t = useT()
   const [input, setInput] = useState("")
   const [showCollections, setShowCollections] = useState(false)
+  const sidebarView = useAppStore(state => state.sidebarView)
+  const { names, body } = splitSkillMessage(input, true)
+  const [picker, setPicker] = useState<SlashToken | "button" | null>(null)
+  const [catalog, setCatalog] = useState<{ agent: string | null; rows: DiscoverableSkill[] | null }>()
+  const [highlight, setHighlight] = useState(0)
+  const pickerId = useId()
+  const slash = picker === "button" ? null : picker
+  const showSkills = picker !== null && sidebarView === "chat"
+  const needSkills = showSkills || (names.length > 0 && sidebarView === "chat")
+  const current = catalog?.agent === activeAgentId ? catalog : undefined
+  const chatSkills = current?.rows ?? []
+  const options = skillOptions(chatSkills, slash?.query ?? "", names)
+  const available = options.filter(item => !item.disabled)
+  const focused = slash ? available[highlight] ?? available[0] : undefined
+  const activeOption = focused ? pickerId + "-" + focused.id : undefined
+  const selectedSkills = names.flatMap(name => {
+    const matches = chatSkills.filter(skill => skill.name === name)
+    return matches.length === 1 ? [{ name, id: matches[0].id }] : []
+  })
+  const invalidSkills = names.length > 5 || names.length !== selectedSkills.length
+  const skillsButtonRef = useRef<HTMLButtonElement>(null)
   // 这两项住在 store：与 provider/model 一致，并随消息存进会话 config
   const thinking = useAppStore((s) => s.thinking)
   const setThinking = useAppStore((s) => s.setThinking)
@@ -91,6 +118,55 @@ export function ChatInput() {
   const providerButtonRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => { fetchCollections() }, [fetchCollections])
+
+  useEffect(() => {
+    if (!needSkills) { setCatalog(undefined); return }
+    let cancelled = false
+    void discoverChatSkills(activeAgentId).then(rows => {
+      if (!cancelled) setCatalog({ agent: activeAgentId, rows })
+    }).catch(() => {
+      if (!cancelled) setCatalog({ agent: activeAgentId, rows: null })
+    })
+    return () => { cancelled = true }
+  }, [activeAgentId, needSkills])
+
+  useEffect(() => {
+    setPicker(null)
+    setHighlight(0)
+  }, [sidebarView, sessionId, activeAgentId])
+
+  useEffect(() => {
+    if (activeOption) document.getElementById(activeOption)?.scrollIntoView({ block: "nearest" })
+    if (picker === "button" && current?.rows && document.activeElement === skillsButtonRef.current) {
+      document.getElementById(pickerId)?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true })
+    }
+  }, [activeOption, picker, pickerId, current])
+
+  function updateDraft(el: HTMLTextAreaElement) {
+    setInput(skillMessage(names, el.value))
+    const command = el.selectionStart === el.selectionEnd ? slashAt(el.value, el.selectionStart) : null
+    setPicker(command)
+    setHighlight(0)
+    if (command) { setShowCollections(false); setShowProviderMenu(false) }
+  }
+
+  function chooseSkill(name: string) {
+    const offset = skillMessage(names, "").length
+    const token = slash && { ...slash, start: slash.start + offset, end: slash.end + offset }
+    const result = insertSkill(skillMessage(names, body), name, token)
+    const next = splitSkillMessage(result.text, true)
+    const caret = Math.max(0, result.caret - (result.text.length - next.body.length))
+    setInput(result.text)
+    setPicker(null)
+    textareaRef.current?.focus({ preventScroll: true })
+    requestAnimationFrame(() => textareaRef.current?.setSelectionRange(caret, caret))
+  }
+
+  function removeSkill(name: string) {
+    setInput(skillMessage(names.filter(item => item !== name), body))
+    setPicker(null)
+    textareaRef.current?.focus({ preventScroll: true })
+  }
 
   /* The provider/model selection persists in localStorage but the config it
      points into changes underneath it (retired model snapshots, edited
@@ -147,7 +223,7 @@ export function ChatInput() {
   const drafts = attachments.drafts.filter(draft => !draft.attachment || !reserved.attachments.has(draft.attachment.id))
   const ready = attachments.ready.filter(file => !reserved.attachments.has(file.id))
   const comments = review.comments.filter(comment => !reserved.comments.has(comment.id))
-  const canSend = canSendReview(input, drafts, comments.length > 0)
+  const canSend = !invalidSkills && canSendReview(input, drafts, comments.length > 0)
   const generating = isStreaming || Boolean(queue?.running)
   const showStop = generating && !input.trim() && !canSend
   const actionLabel = t(showStop ? "chat.stopGenerating"
@@ -158,18 +234,41 @@ export function ChatInput() {
   const handleSend = async () => {
     if (!canSend || showStop) return
     const text = input.trim()
+    setPicker(null)
     setInput("")
     textareaRef.current?.focus({ preventScroll: true })
     try {
-      const accepted = await sendMessage(text, ready)
-      if (!accepted && useAppStore.getState().sessionId === sessionId) setInput(draft => draft || text)
+      const accepted = await sendMessage(text, ready, selectedSkills)
+      if (!accepted && useAppStore.getState().sessionId === sessionId) setInput(draft => draft || input)
     } catch (error) {
       showSendError(error)
     }
   }
 
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if (!imeGuardRef.current.isSubmitEnter(e)) return
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposing(e)) return
+    const submit = imeGuardRef.current.isSubmitEnter(e)
+    if (slash && showSkills) {
+      if (e.key === "Escape") { e.preventDefault(); setPicker(null); return }
+      if (available.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault()
+        setHighlight(index => (index + (e.key === "ArrowDown" ? 1 : -1) + available.length) % available.length)
+        return
+      }
+      if (submit || (e.key === "Tab" && !e.shiftKey && focused)) {
+        e.preventDefault()
+        if (focused) chooseSkill(focused.name)
+        else if (current) setPicker(null)
+        return
+      }
+      if (["ArrowLeft", "ArrowRight", "Home", "End", "Tab"].includes(e.key)) setPicker(null)
+    }
+    if (e.key === "Backspace" && names.length && !e.currentTarget.selectionStart && !e.currentTarget.selectionEnd) {
+      e.preventDefault()
+      removeSkill(names[names.length - 1])
+      return
+    }
+    if (!submit) return
     e.preventDefault()
     void handleSend()
   }
@@ -181,7 +280,6 @@ export function ChatInput() {
       : t("chat.nCollections", { n: selectedCollections.length })
 
   const composerRef = useRef<HTMLDivElement>(null)
-  const sidebarView = useAppStore((s) => s.sidebarView)
   useEffect(() => {
     if (sidebarView !== "chat") return
     const el = composerRef.current
@@ -191,7 +289,16 @@ export function ChatInput() {
     }
   }, [sidebarView, sessionId])
 
-  const modelLabel = chatModelLabel(activeProvider, activeModel, t("chat.defaultProvider"))
+  useEffect(() => {
+    if (sidebarView !== "chat" || (!showProviderMenu && !activeAgentId)) return
+    let active = true
+    void listAgentPresets().then((rows) => { if (active) setAgents(rows) }).catch(() => {})
+    return () => { active = false }
+  }, [showProviderMenu, activeAgentId, sidebarView])
+
+  const modelLabel = activeAgentId
+    ? agents?.find((agent) => agent.id === activeAgentId)?.name ?? t(agents ? "agentWorkspace.unavailableAgent" : "agentWorkspace.selectedAgent")
+    : chatModelLabel(activeProvider, activeModel, t("chat.defaultProvider"))
 
   const hoveredProviderObj = hoveredProvider
     ? providerList.find((p) => p.id === hoveredProvider)
@@ -234,13 +341,30 @@ export function ChatInput() {
       <ChatAttachmentDrafts manager={{ ...attachments, drafts }} />
       {/* Input — single quiet line on top, tools docked below (ChatGPT-style) */}
       <div className="pm-chat-composer-field">
+        {!!names.length && <div className="sd-chat-skill-draft">
+          {names.map(name => <span key={name}>
+            <ChatSkillLink name={name} id={selectedSkills.find(skill => skill.name === name)?.id} agentId={activeAgentId ?? undefined} />
+            <Button variant="ghost" size="icon-xs" aria-label={t("common.remove") + " " + name} onClick={() => removeSkill(name)}><X/></Button>
+          </span>)}
+          {invalidSkills && current && <span role="status" className="sd-agent-muted">
+            {t(names.length > 5 ? "agentWorkspace.explicitLimit" : current.rows ? "agentWorkspace.skillOff" : "agentWorkspace.failed")}
+          </span>}
+        </div>}
         <textarea
           ref={textareaRef}
+          aria-autocomplete="list"
+          aria-controls={showSkills && slash ? pickerId : undefined}
+          aria-activedescendant={activeOption}
           className="pm-chat-composer-textarea"
           placeholder={t("chat.askPlaceholder")}
           rows={1}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
+          value={body}
+          onChange={event => updateDraft(event.currentTarget)}
+          onClick={event => {
+            const el = event.currentTarget
+            setPicker(el.selectionStart === el.selectionEnd ? slashAt(el.value, el.selectionStart) : null)
+            setHighlight(0)
+          }}
           onKeyDown={handleKeyDown}
           onCompositionStart={() => imeGuardRef.current.onCompositionStart()}
           onCompositionEnd={() => {
@@ -253,6 +377,35 @@ export function ChatInput() {
       {/* Tool row — web toggle · collections · spacer · model · thinking · send */}
       <div className="pm-chat-composer-tools">
         <ChatAttachmentPicker manager={attachments} />
+        <button ref={skillsButtonRef} type="button" className="pm-chat-tool-icon"
+          title={t("agentWorkspace.chooseChatSkill") + " (/)"} aria-label={t("agentWorkspace.chooseChatSkill")}
+          aria-haspopup="menu" aria-expanded={picker === "button"} onClick={() => {
+            setPicker(picker === "button" ? null : "button")
+            setShowCollections(false)
+            setShowProviderMenu(false)
+          }}>
+          <BookOpen className="size-4" strokeWidth={1.75} />
+        </button>
+        <SoftMenu open={showSkills} portal anchorRef={slash ? textareaRef : skillsButtonRef} autoFocus={picker === "button"}
+          role={slash ? "listbox" : "menu"} id={pickerId} className="sd-chat-skill-menu"
+          onMouseDown={event => { if (slash) event.preventDefault() }}
+          onClose={() => setPicker(null)} aria-label={t("agentWorkspace.chooseChatSkill")}>
+          {names.length >= 5 ? <div className="sd-menu-empty">{t("agentWorkspace.explicitLimit")}</div> :
+            options.length ? options.map(skill => <MenuItem key={skill.id} id={pickerId + "-" + skill.id}
+              role={slash ? "option" : "menuitem"} aria-selected={slash ? skill.id === focused?.id : undefined}
+              tabIndex={slash ? -1 : undefined} disabled={skill.disabled} title={skill.description}
+              onClick={() => chooseSkill(skill.name)}>
+              <span className="sd-chat-skill-row">
+                <MenuItemTitle className="truncate">/{skill.name}</MenuItemTitle>
+                <MenuItemDescription className="truncate">{skill.ambiguous ? t("agentWorkspace.ambiguous") : skill.description}</MenuItemDescription>
+              </span>
+              {skill.selected && <MenuCheck checked/>}
+            </MenuItem>) : <div role="status" className="sd-menu-empty">
+              {t(!current ? "agentWorkspace.loadingChatSkills" : !current.rows ? "agentWorkspace.failed" :
+                chatSkills.length ? "common.noMatches" : "agentWorkspace.noChatSkills")}
+            </div>}
+        </SoftMenu>
+
         {/* Web search — icon-only toggle, lights up green when on */}
         <button
           type="button"
@@ -272,6 +425,7 @@ export function ChatInput() {
             aria-haspopup="dialog" aria-expanded={showCollections}
             onClick={() => {
               setShowCollections((v) => !v)
+              setPicker(null)
               setShowProviderMenu(false)
             }}
             className={cn(
@@ -304,12 +458,13 @@ export function ChatInput() {
             aria-haspopup="menu" aria-expanded={showProviderMenu}
             onClick={() => {
               setShowProviderMenu((v) => !v)
+              setPicker(null)
               setShowCollections(false)
               setHoveredProvider(activeProvider || providerList[0]?.id || null)
             }}
             className={cn(
               "pm-chat-tool-chip",
-              activeProvider && "is-on",
+              (activeAgentId || activeProvider) && "is-on",
               showProviderMenu && "is-menu-open",
             )}
           >
@@ -324,35 +479,45 @@ export function ChatInput() {
             connectedPanel={hoveredProvider && hoveredModels.length > 0 ? <>
               <div className="sd-menu-title">{t("menus.models")}</div>
               {hoveredModels.map(m => <MenuItem key={m} role="menuitemradio"
-                aria-checked={activeProvider === hoveredProvider && activeModel === m}
-                active={activeProvider === hoveredProvider && activeModel === m} title={m}
+                aria-checked={!activeAgentId && activeProvider === hoveredProvider && activeModel === m}
+                active={!activeAgentId && activeProvider === hoveredProvider && activeModel === m} title={m}
                 onClick={() => {
+                  setActiveAgentId(null)
                   useAppStore.getState().setActiveProvider(hoveredProvider)
                   setActiveModel(m); setShowProviderMenu(false)
                   providerButtonRef.current?.focus()
-                }}><span className="truncate">{m}</span><MenuCheck checked={activeProvider === hoveredProvider && activeModel === m} /></MenuItem>)}
+                }}><span className="truncate">{m}</span><MenuCheck checked={!activeAgentId && activeProvider === hoveredProvider && activeModel === m} /></MenuItem>)}
             </> : undefined}>
             <div className="sd-menu-title">{t("menus.providers")}</div>
-            <MenuItem role="menuitemradio" aria-checked={!activeProvider} active={!activeProvider}
+            <MenuItem role="menuitemradio" aria-checked={!activeAgentId && !activeProvider} active={!activeAgentId && !activeProvider}
               onMouseEnter={() => setHoveredProvider(null)} onClick={() => {
-                useAppStore.getState().setActiveProvider(null); setActiveModel(null); setShowProviderMenu(false)
+                setActiveAgentId(null); useAppStore.getState().setActiveProvider(null); setActiveModel(null); setShowProviderMenu(false)
                 providerButtonRef.current?.focus()
-              }}><Cpu className="sd-menu-icon" /><span className="flex-1">{t("chat.defaultProvider")}</span><MenuCheck checked={!activeProvider} /></MenuItem>
+              }}><Cpu className="sd-menu-icon" /><span className="flex-1">{t("chat.defaultProvider")}</span><MenuCheck checked={!activeAgentId && !activeProvider} /></MenuItem>
             {providerList.map(p => {
               const chatModels = providerChatModels(p)
               return <MenuItem key={p.id} data-submenu-trigger={chatModels.length ? "" : undefined}
                 aria-haspopup={chatModels.length ? "menu" : undefined} aria-expanded={chatModels.length ? hoveredProvider === p.id : undefined}
-                active={activeProvider === p.id} title={p.name || p.model}
+                active={!activeAgentId && activeProvider === p.id} title={p.name || p.model}
                 onMouseEnter={() => setHoveredProvider(p.id)} onClick={() => {
                   if (hoveredProvider !== p.id && chatModels.length) { setHoveredProvider(p.id); return }
+                  setActiveAgentId(null)
                   useAppStore.getState().setActiveProvider(p.id)
                   setActiveModel(p.default_model && chatModels.includes(p.default_model) ? p.default_model : chatModels[0] ?? p.model ?? null)
                   setShowProviderMenu(false); providerButtonRef.current?.focus()
                 }}><Cpu className="sd-menu-icon" /><span className="flex-1 truncate">{p.name || p.model}</span>
-                {chatModels.length > 0 ? <ChevronRight size={13} /> : <MenuCheck checked={activeProvider === p.id} />}
+                {chatModels.length > 0 ? <ChevronRight size={13} /> : <MenuCheck checked={!activeAgentId && activeProvider === p.id} />}
               </MenuItem>
             })}
             {providers.length === 0 && <div className="sd-menu-empty">{t("common.noOptions")}</div>}
+            {!!agents?.length && <>
+              <div className="sd-menu-title">{t("agentWorkspace.agents")}</div>
+              {agents.map((agent) => <MenuItem key={agent.id} role="menuitemradio"
+                aria-checked={activeAgentId === agent.id} active={activeAgentId === agent.id} title={agent.model}
+                onMouseEnter={() => setHoveredProvider(null)} onClick={() => {
+                  setActiveAgentId(agent.id); setShowProviderMenu(false); providerButtonRef.current?.focus()
+                }}><span className="flex-1 truncate">{agent.name}</span><MenuCheck checked={activeAgentId === agent.id} /></MenuItem>)}
+            </>}
           </SoftMenu>
         </div>
 

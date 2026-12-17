@@ -494,3 +494,18 @@ def test_text_preview_exposes_page_map_only_for_the_native_text_prefix(api):
     assert client.get(route).json()["position_map"] == points
     store.finish("owned", a.id, content="Rewritten by OCR.", position_map=points, images=[], parser="local")
     assert client.get(route).json()["position_map"] == []
+
+
+def test_generated_sheet_preview_uses_printed_copy_and_keeps_download(api):
+    from src.chat_attachments.store import for_sessions
+    from src.chat_outputs.service import publish_output
+
+    client, sessions = api
+    original = b"sample workbook"
+    preview = b"%PDF-1.4\npreview"
+    record = publish_output(sessions, "owned", "example.xlsx", original, operation="preview-example",
+                            source={}, preview_data=preview)
+    base = f"/api/sessions/owned/attachments/{record['id']}"
+    assert client.get(base + "/preview").content == preview
+    assert client.get(base + "/source").content == original
+    assert for_sessions(sessions).get("owned", record["id"]).generated

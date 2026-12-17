@@ -20689,24 +20689,19 @@ button.pm-files-row-edit {
   --pm-chat-composer-reserve: max(9.5rem, calc(var(--pm-chat-dock-height, 0px) + 36px));
   padding-bottom: var(--pm-chat-composer-reserve);
 }
-/* Session switch: opacity only — frozen content keeps height (no stage jitter) */
+/* Keep the chat position under the control of its scroll container. */
 .pm-chat-thread-fade {
   min-height: 100%;
-  opacity: 1;
-  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: opacity;
+  overflow-anchor: none;
 }
-.pm-chat-thread-fade.is-out {
-  opacity: 0;
-  pointer-events: none;
-}
-.pm-chat-thread-fade.is-in {
-  opacity: 1;
-}
-@media (prefers-reduced-motion: reduce) {
+@media (prefers-reduced-motion: no-preference) {
   .pm-chat-thread-fade {
-    transition-duration: 0.01ms !important;
+    animation: pm-thread-enter 180ms ease-out;
   }
+}
+@keyframes pm-thread-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 /*
  * Scroll edge fades — soft dissolve as content leaves the viewport.
@@ -22152,6 +22147,15 @@ button.pm-files-row-edit {
 .pm-chat-trail-body > div {
   overflow: hidden;
   min-height: 0;
+}
+.pm-chat-trail-viewport {
+  --pm-chat-trail-row-height: 2.125rem;
+  max-block-size: calc(5 * var(--pm-chat-trail-row-height));
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+.pm-chat-trail-steps > * {
+  min-block-size: var(--pm-chat-trail-row-height);
 }
 /* Chevron rotates around center (same as .pm-rail-chev) */
 .pm-chat-trail-chev {

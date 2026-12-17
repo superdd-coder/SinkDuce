@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import AsyncGenerator
 
+import httpx
+
 from src.async_ctx import run_with_context
 from src.chatbox.note_changes import (
     merge_note_changes, note_changes_from_result, note_references_from_history,
@@ -457,6 +459,27 @@ def _format_current_time() -> str:
 # ChatboxAgent
 # ═══════════════════════════════════════════════════════════════════
 
+# During iteration the SDK exposes body-level failures directly.
+_STREAM_BODY_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout)
+
+
+def _stream_result_is_complete(reason, tool_calls):
+    if not tool_calls:
+        return reason in {"stop", "length", "content_filter"}
+    if reason not in {"tool_calls", "function_call", "stop"}:
+        return False
+    for call in tool_calls.values():
+        function = call["function"]
+        if not call["id"] or not function["name"]:
+            return False
+        try:
+            if not isinstance(json.loads(function["arguments"] or "{}"), dict):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 # Outer LLM↔tool loop (web + structure + KB + synthesis). Higher than the
 # agentic-search-only cap so HITL web / multi-tool turns still fit.
 _MAX_TOOL_ROUNDS = 15
@@ -533,6 +556,7 @@ class ChatboxAgent:
         from src.chat_attachments.store import for_sessions
         self._attachments = for_sessions(session_store)
         self._llm = chat_llm
+        self.workspace_runtime = None
         self._agentic = agentic_service
         self._direct = direct_module
         self._system_prompt = system_prompt
@@ -574,6 +598,7 @@ class ChatboxAgent:
         web_search_enabled: bool = False,
         has_meetings: bool = True,
         catalog_sources: set[str] | None = None,
+        analysis_enabled: bool = False,
     ):
         """Return (tools, system_prompt, catalog_text) for the given mode."""
         is_meeting = session_id.startswith("meeting_")
@@ -583,14 +608,14 @@ class ChatboxAgent:
             tools = tools_for_mode(
                 "direct", is_group=True, web_search_enabled=web_search_enabled,
             )
-            return self._with_attachment_tools(session_id, tools, MEETING_GROUP_CHAT_SYSTEM_PROMPT, "")
+            return self._with_attachment_tools(session_id, tools, MEETING_GROUP_CHAT_SYSTEM_PROMPT, "", deliverables=False)
         if mode == "direct":
             if is_meeting:
                 from src.prompts import MEETING_CHAT_SYSTEM_PROMPT
                 tools = tools_for_mode(
                     "direct", is_meeting=True, web_search_enabled=web_search_enabled,
                 )
-                return self._with_attachment_tools(session_id, tools, MEETING_CHAT_SYSTEM_PROMPT, "")
+                return self._with_attachment_tools(session_id, tools, MEETING_CHAT_SYSTEM_PROMPT, "", deliverables=False)
             tools = tools_for_mode(
                 "direct", is_meeting=False, web_search_enabled=web_search_enabled,
                 has_meetings=has_meetings,
@@ -598,13 +623,13 @@ class ChatboxAgent:
             cols = collections or self._get_collections(session_id)
             col_name = cols[0] if cols else "this collection"
             system_prompt = QUICK_CHAT_SYSTEM_PROMPT % {"collection_name": col_name}
-            return self._with_attachment_tools(session_id, tools, system_prompt, "")
+            return self._with_attachment_tools(session_id, tools, system_prompt, "", deliverables=False)
         catalog_text = self._build_catalog_text(session_id, collections=collections, source_ids=catalog_sources)
         tools = tools_for_mode(
             "agentic", is_meeting=False, web_search_enabled=web_search_enabled,
             has_meetings=has_meetings,
         )
-        return self._with_attachment_tools(session_id, tools, self._system_prompt, catalog_text)
+        return self._with_attachment_tools(session_id, tools, self._system_prompt, catalog_text, analysis_enabled=analysis_enabled)
 
     def _prepare_chat_attachments(self, sid, ids):
         from src.chat_attachments.service import prepare_for_model
@@ -619,7 +644,7 @@ class ChatboxAgent:
             ensure_chat_vision(self._llm)
         prepare_for_model(self._attachments, sid, ids, is_visual=_chat_model_is_visual(self._llm))
 
-    def _with_attachment_tools(self, sid, tools, prompt, catalog):
+    def _with_attachment_tools(self, sid, tools, prompt, catalog, *, deliverables=True, analysis_enabled=False):
         from src.prompts import CHAT_ATTACHMENT_TOOLS, CHAT_REPORT_TOOLS, CHAT_CITATION_RULES, CHAT_REPORT_RULES
         tools = [*tools, *(t for t in CHAT_REPORT_TOOLS if t['function']['name'] not in {x['function']['name'] for x in tools})]
         if CHAT_CITATION_RULES not in prompt:
@@ -627,6 +652,35 @@ class ChatboxAgent:
         if self._attachments.list(sid, bound_only=True):
             names = {t["function"]["name"] for t in tools}
             tools = [*tools, *(t for t in CHAT_ATTACHMENT_TOOLS if t["function"]["name"] not in names)]
+        from src.agent_workspace.service import disabled_tools
+        from src.prompts import (
+            LOAD_AGENT_SKILL_TOOL, GENERATE_OFFICE_FILE_TOOL, CHAT_OFFICE_FILE_RULES,
+            CHAT_ANALYSIS_TOOLS, CHAT_ANALYSIS_RULES,
+        )
+        from src.analysis_workspace.service import ANALYSIS_TOOL_NAMES
+
+        office_name = GENERATE_OFFICE_FILE_TOOL["function"]["name"]
+        names = {tool["function"]["name"] for tool in tools}
+        if deliverables:
+            if office_name not in names:
+                tools.append(GENERATE_OFFICE_FILE_TOOL)
+            tools.extend(tool for tool in CHAT_ANALYSIS_TOOLS if tool["function"]["name"] not in names
+                         and (analysis_enabled or tool["function"]["name"] not in ANALYSIS_TOOL_NAMES))
+        runtime = self.workspace_runtime
+        if runtime is not None:
+            if runtime.skills and all(tool["function"]["name"] != "load_agent_skill" for tool in tools):
+                tools.append(LOAD_AGENT_SKILL_TOOL)
+            tools = runtime.filter_tools(tools)
+            custom_prompt = runtime.prompt()
+            if custom_prompt and custom_prompt not in prompt:
+                prompt += "\n\n" + custom_prompt
+        elif disabled := disabled_tools():
+            tools = [tool for tool in tools if tool["function"]["name"] not in disabled]
+        names = {tool["function"]["name"] for tool in tools}
+        if office_name in names and CHAT_OFFICE_FILE_RULES not in prompt:
+            prompt += "\n\n" + CHAT_OFFICE_FILE_RULES
+        if names & ANALYSIS_TOOL_NAMES and CHAT_ANALYSIS_RULES not in prompt:
+            prompt += "\n\n" + CHAT_ANALYSIS_RULES
         return tools, prompt, catalog
 
     def _forced_collection(self, mode: str, collections: list[str] | None) -> str | None:
@@ -645,6 +699,19 @@ class ChatboxAgent:
         web_search_enabled: bool = False,
         has_meetings: bool = True,
     ) -> bool:
+        from src.agent_workspace.service import LOAD_SKILL, disabled_tools
+        runtime = self.workspace_runtime
+        if runtime is not None:
+            if not runtime.allows(tool_name):
+                return False
+            if tool_name == LOAD_SKILL:
+                return True
+        elif tool_name in disabled_tools():
+            return False
+        from src.analysis_workspace.service import ANALYSIS_TOOL_NAMES, LIST_FILES, socket_path
+        if tool_name in {"generate_office_file", LIST_FILES, *ANALYSIS_TOOL_NAMES}:
+            return (mode == "agentic" and not session_id.startswith(("quick_", "meeting_", "group_"))
+                    and (tool_name not in ANALYSIS_TOOL_NAMES or socket_path() is not None))
         from src.chat_attachments.service import TOOL_NAMES
         from src.reports.tools import TOOL_NAMES as REPORT_TOOLS
         if tool_name in REPORT_TOOLS:
@@ -904,6 +971,8 @@ class ChatboxAgent:
         # Non-meeting: keep system_hist for rare stored system context.
         system_hist = [] if is_meeting else [m for m in hist if m.role == "system"]
         dialogue_hist = [m for m in hist if m.role != "system" and history_permitted(m.metadata)]
+        if self.workspace_runtime is not None:
+            dialogue_hist = self.workspace_runtime.filter_history(dialogue_hist)
         # Incremental persist writes this-turn tools to DB. extra_messages is
         # the live copy — drop the flushed tail so the LLM does not read twice.
         if extra_messages:
@@ -996,11 +1065,17 @@ class ChatboxAgent:
         if parts and evidence_registry is not None:
             from src.chatbox.citations import annotate_attachment_parts
             parts = annotate_attachment_parts(evidence_registry, parts, self._attachments, session_id)
+        runtime = self.workspace_runtime
+        explicit = runtime.explicit_context(runtime.resolve_requested(user_message)) if runtime else ""
         if parts:
             messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + CHAT_ATTACHMENT_POLICY}
+        if parts or explicit:
             for m in reversed(messages):
                 if m.get("role") == "user":
-                    m["content"] = [{"type": "text", "text": m.get("content") or ""}, *parts]
+                    content = m.get("content") or ""
+                    if explicit:
+                        content = f"{content}\n\n{explicit}"
+                    m["content"] = [{"type": "text", "text": content}, *parts] if parts else content
                     break
 
         messages = hydrate_attachment_history(self._attachments, session_id, messages,
@@ -1090,6 +1165,12 @@ class ChatboxAgent:
         from src.chatbox.citations import registry_from_history
         from src.reports.tools import execute_report_tool, changes_from_result, merge_report_changes
         evidence = registry_from_history(self._store, session_id)
+        from src.chat_outputs.review import OfficeReview
+        from src.chat_outputs.service import merge_file_changes, requires_model_formulas
+
+        office_review = OfficeReview(self._store, reports, session_id, evidence,
+                                     formula_links=requires_model_formulas(user_message))
+        file_changes: list[dict] = []
         evidence.sources.include(prompt_sources.metadata())
         source_cursor = 0
         tx_lookup_dry = False
@@ -1156,12 +1237,35 @@ class ChatboxAgent:
                         args = {"raw_query": user_message, "generate_answer": True} if mode != "direct" else {"query": user_message}
 
                     is_multimodal = False
+                    preview_images = []
                     tool_persist_text: str | None = None
                     qa_result = None
                     qa_bundle = None
                     tool_content: str | list
 
-                    if tool_name in {"create_report", "get_report", "update_report", "revise_report"}:
+                    if tool_name == "load_agent_skill":
+                        tool_content = self.workspace_runtime.read_skill(args)
+                        tool_persist_text = "[Skill instructions were loaded for this turn]"
+                        total_tool_calls += 1
+                    elif tool_name == "list_conversation_files":
+                        from src.analysis_workspace.service import conversation_files
+                        tool_content = json.dumps(conversation_files(self._store, session_id), ensure_ascii=False)
+                        total_tool_calls += 1
+                    elif tool_name in {"run_python_analysis", "publish_analysis_files"}:
+                        tool_content = json.dumps({"error": "Python analysis requires a streaming chat"})
+                        total_tool_calls += 1
+                    elif tool_name == "generate_office_file":
+                        try:
+                            result, preview_images = office_review.execute(args, visual=_chat_model_is_visual(self._llm))
+                            merge_file_changes(file_changes, result.get("files", []))
+                            tool_content = json.dumps(result, ensure_ascii=False)
+                            if result.get("status") == "review_required":
+                                tool_persist_text = json.dumps({k: result[k] for k in ("status", "draft_id", "filename")})
+                                tool_content = _office_preview_content(extra_messages, tool_content, preview_images)
+                        except (ValueError, OSError, PermissionError) as exc:
+                            tool_content = json.dumps({"error": str(exc)})
+                        total_tool_calls += 1
+                    elif tool_name in {"create_report", "get_report", "update_report", "revise_report"}:
                         tool_content = execute_report_tool(self._store, session_id, tool_name, args, evidence,
                             f"{turn_message.id}:{tc.get('id', '')}", report_store=reports)
                         total_tool_calls += 1
@@ -1422,11 +1526,14 @@ class ChatboxAgent:
                         "content": tool_content,
                         "_qa_projects": qa_projects,
                         "_source_access": source_metadata,
+                        **({"_office_preview": True} if preview_images else {}),
                         **({"_persist_text": tool_persist_text} if tool_persist_text else {}),
                         **({"_qa_bundle": qa_bundle} if qa_bundle and qa_bundle.posts else {}),
                     })
             else:
                 # ── LLM returned text — final answer ──
+                if office_review.pending():
+                    continue
                 final_answer = response.get("content", "") or ""
                 break
 
@@ -1437,8 +1544,13 @@ class ChatboxAgent:
                 _MAX_TOOL_ROUNDS, total_tool_calls,
             )
             _persist_extra_messages(self._store, session_id, extra_messages)
+            messages = build_turn_messages()
+            if office_review.pending():
+                from src.prompts import CHAT_OFFICE_REVIEW_INCOMPLETE
+
+                messages.append({"role": "system", "content": CHAT_OFFICE_REVIEW_INCOMPLETE})
             final_answer = _force_generate_answer(
-                self._llm, build_turn_messages(),
+                self._llm, messages,
                 **({"responses": responses} if responses is not None else {}),
                 **({"retry_context": retry_context} if qa_evidence.posts else {}),
             )
@@ -1446,11 +1558,11 @@ class ChatboxAgent:
         all_sources += qa_evidence.sources(evidence)
         # Save assistant message + extra messages (tool calls/results)
         _persist_extra_messages(self._store, session_id, extra_messages)
-        if final_answer or note_changes or report_changes:
+        if final_answer or note_changes or report_changes or file_changes:
             self._store.add_message(
                 session_id, "assistant", final_answer,
                 sources=all_sources if all_sources else None,
-                metadata={"tool_calls": total_tool_calls, "note_changes": note_changes, "citations": evidence.used(final_answer), "report_changes": report_changes, **evidence.sources.metadata(), **qa_turn.search_metadata(), **qa_evidence.metadata()},
+                metadata={"tool_calls": total_tool_calls, "note_changes": note_changes, "citations": evidence.used(final_answer), "report_changes": report_changes, **({"file_changes": file_changes} if file_changes else {}), **evidence.sources.metadata(), **qa_turn.search_metadata(), **qa_evidence.metadata()},
             )
 
         return ChatResponse(
@@ -1483,8 +1595,10 @@ class ChatboxAgent:
         reports = report_store(self._store).bind_session(session_id)
         batches = reports.freeze_reviews(session_id, report_reviews, user_message) if report_reviews else []
         from src.reports.completion import review_execution, completion_text
-        try:
-            async for ev in self._chat_stream_body(
+        from src.analysis_workspace.service import AnalysisTurn
+        analysis = AnalysisTurn(self._store, session_id)
+        analysis.runtime = self.workspace_runtime
+        body_stream = self._chat_stream_body(
                 session_id,
                 user_message,
                 thinking=thinking,
@@ -1496,7 +1610,10 @@ class ChatboxAgent:
                 attachment_ids=attachment_ids,
                 review_batches=batches,
                 reports=reports,
-            ):
+                analysis=analysis,
+        )
+        try:
+            async for ev in body_stream:
                 if batches and ev.get('type') == 'token':
                     # Model narration is not evidence of a committed document.
                     continue
@@ -1510,6 +1627,11 @@ class ChatboxAgent:
                     reports.release_reviews(session_id, batches)
                 yield ev
         finally:
+            try:
+                await body_stream.aclose()
+            finally:
+                if analysis.job is not None:
+                    await asyncio.shield(analysis.close())
             self._llm = saved_llm
             if batches:
                 reports.release_reviews(session_id, batches)
@@ -1523,6 +1645,7 @@ class ChatboxAgent:
         attachment_ids: list[str] | None = None,
         review_batches: list[dict] | None = None,
         reports=None,
+        analysis=None,
     ) -> AsyncGenerator[dict, None]:
         """Streaming chat — yields SSE event dicts."""
         if not user_message or not user_message.strip():
@@ -1558,6 +1681,7 @@ class ChatboxAgent:
         _tools, _sys_prompt, _cat_text = self._resolve_tools_and_prompt(
             mode, session_id, collections, web_search_enabled=web_search_enabled,
             has_meetings=has_meetings, catalog_sources=prompt_sources.collections,
+            analysis_enabled=bool(analysis and analysis.path),
         )
         if review_batches:
             from src.prompts import CHAT_REPORT_REVIEW_RULES, CHAT_REPORT_REVIEW_CONTEXT
@@ -1621,10 +1745,27 @@ class ChatboxAgent:
 
         # Save user message
         attachments = self._attachments.bind(session_id, attachment_ids or [])
-        _tools, _sys_prompt, _cat_text = self._with_attachment_tools(session_id, _tools, _sys_prompt, _cat_text)
+        _tools, _sys_prompt, _cat_text = self._with_attachment_tools(
+            session_id, _tools, _sys_prompt, _cat_text,
+            deliverables=mode == "agentic" and not session_id.startswith(("quick_", "meeting_", "group_")),
+            analysis_enabled=bool(analysis and analysis.path),
+        )
         if review_batches:
             _tools = [tool for tool in _tools if tool['function']['name'] != 'update_report']
         user_metadata = {}
+        if self.workspace_runtime is not None:
+            requested = self.workspace_runtime.resolve_requested(user_message)
+            if requested:
+                user_metadata["skills"] = [
+                    {"id": key, "name": self.workspace_runtime.skills[key].name} for key in requested
+                ]
+        from src.agent_workspace.models import AgentRecord
+        if self.workspace_runtime is not None and isinstance(self.workspace_runtime.preset, AgentRecord):
+            preset = self.workspace_runtime.preset
+            user_metadata["agent"] = {
+                "id": preset.id, "revision": preset.revision, "name": preset.name,
+                "provider_id": preset.provider_id, "model": preset.model,
+            }
         if attachments:
             user_metadata["attachments"] = [a.model_dump() for a in attachments]
         if review_batches:
@@ -1640,6 +1781,36 @@ class ChatboxAgent:
         extra_messages: list[dict] = []
         responses = OpenAIResponsesChat.for_provider(self._llm)
         _extra_saved = 0
+        file_changes: list[dict] = []
+        from src.chat_outputs.service import is_workbook_retry, merge_file_changes, requests_financial_workbook, requires_model_formulas
+        from src.analysis_workspace.service import (
+            ANALYSIS_TOOL_NAMES, LIST_FILES, PUBLISH_FILES, RUN_PYTHON, conversation_files,
+            checked_delivery_text, is_delivery_retry, requested_office_output, requests_file, skip_automatic_delivery,
+        )
+        workbook_requested = requests_financial_workbook(user_message)
+        previous_requests = []
+        delivery_retry = is_delivery_retry(user_message)
+        if is_workbook_retry(user_message) or delivery_retry:
+            previous_requests = [message.content for message in self._store.get_messages(session_id, limit=16)
+                                 if message.role == "user" and message.id != turn_message.id]
+            workbook_requested = requests_financial_workbook(user_message, previous_requests)
+        output_request = user_message
+        if delivery_retry:
+            output_request = next((text for text in reversed(previous_requests) if not is_delivery_retry(text)), user_message)
+        model_formulas = requires_model_formulas(output_request, previous_requests)
+        from src.chat_outputs.review import OfficeReview
+
+        office_review_retries = 0
+        workspace_review_pending = False
+        workspace_preview_repeated = False
+        workspace_repair = False
+        workspace_workbooks: list[str] = []
+        last_analysis_result = None
+        repeated_analysis_results = 0
+        delivery_attempts = 0
+        workbook_delivery_rounds = 3 if workbook_requested and any(
+            tool["function"]["name"] in {PUBLISH_FILES, "generate_office_file"} for tool in _tools
+        ) else 0
         all_sources: list[dict] = []
         note_changes: list[dict] = []
         report_changes: list[dict] = []
@@ -1660,6 +1831,35 @@ class ChatboxAgent:
             from src.reports.validation import repair_review
             return repair_review(review_llm, parent, task, edits, results, issues)
         evidence = registry_from_history(self._store, session_id)
+        office_review = OfficeReview(self._store, reports, session_id, evidence, formula_links=model_formulas, workspace=analysis)
+        if (analysis and not review_batches and not (self.workspace_runtime and self.workspace_runtime.preview)
+                and {RUN_PYTHON, PUBLISH_FILES} <= {t["function"]["name"] for t in _tools}):
+            analysis.requested_suffix = requested_office_output(output_request)
+
+        requested_delivery = bool(
+            analysis and not skip_automatic_delivery(output_request)
+            and (analysis.requested_suffix or delivery_retry or requests_file(output_request))
+        )
+
+        def has_checkpoint():
+            if not requested_delivery or not analysis.checkpoint or office_review.pending():
+                return False
+            name = analysis.checkpoint[0].rsplit("/", 1)[-1].lower()
+            return not any(file["filename"].lower() == name or
+                           (analysis.requested_suffix and file["filename"].lower().endswith(analysis.requested_suffix))
+                           for file in file_changes)
+
+        def unpublished_office():
+            return bool(analysis and analysis.office_files and not file_changes and not review_batches)
+
+        def verify_tool_access(name):
+            if analysis is not None:
+                analysis.check()
+            for required in ([name, RUN_PYTHON] if name == PUBLISH_FILES else [name]):
+                if not self._is_allowed_tool(required, mode, session_id, web_search_enabled=web_search_enabled,
+                                             has_meetings=has_meetings):
+                    raise PermissionError("The tool is no longer available")
+
         evidence.sources.include(prompt_sources.metadata())
         source_cursor = 0
         tx_lookup_dry = False
@@ -1728,17 +1928,106 @@ class ChatboxAgent:
                         'latest_save_failures':failures}, ensure_ascii=False))})
             return messages
 
-        for _round in range(_MAX_TOOL_ROUNDS):
-            if dry_served >= _MAX_WASTED_DRY_LOOKUPS:
-                # The model keeps re-emitting lookups after the budget was
-                # spent — stop feeding it rounds and force the answer now.
+        stream_retry_available = True
+        review_tools = {"generate_office_file", PUBLISH_FILES}
+        review_rounds = 3 if any(tool["function"]["name"] in review_tools for tool in _tools) else 0
+        repair_rounds = 2 if any(tool["function"]["name"] == RUN_PYTHON for tool in _tools) else 0
+        repairs_used = 0
+        normal_budget = _MAX_TOOL_ROUNDS + workbook_delivery_rounds + review_rounds
+        for _round in range(normal_budget + repair_rounds):
+            if _round >= normal_budget + repairs_used:
+                break
+            tools_round = _tools_this_round()
+            tool_choice = "auto"
+            office_pending = office_review.pending() or workspace_review_pending
+            awaiting_delivery = has_checkpoint()
+            check_answer = unpublished_office()
+            if analysis and analysis.rejected_retries >= 2:
+                # Repeated unchanged submissions cannot repair the failed operation.
+                break
+            if awaiting_delivery and (analysis.lost_job or workspace_preview_repeated):
+                break
+            if awaiting_delivery and not office_pending and analysis.unchanged_checkpoint_steps >= 2:
+                # Repeating checks on identical bytes cannot publish the file.
+                break
+            if analysis and analysis.repeated_timeout:
+                # The retry did not change the timed-out code. Leave non-Python tools available.
+                tools_round = [t for t in tools_round if t["function"]["name"] not in ANALYSIS_TOOL_NAMES]
+                if not tools_round:
+                    break
+            finishing_review = office_pending and (
+                _round >= _MAX_TOOL_ROUNDS or delivery_attempts or dry_served >= _MAX_WASTED_DRY_LOOKUPS
+            )
+            workbook_pending = workbook_delivery_rounds and not any(
+                file["filename"].lower().endswith(".xlsx") for file in file_changes
+            )
+            finishing_workbook = workbook_pending and not office_pending and (
+                _round >= _MAX_TOOL_ROUNDS or repeated_analysis_results >= 2
+                or dry_served >= _MAX_WASTED_DRY_LOOKUPS or delivery_attempts > 0
+            )
+            if finishing_review:
+                allowed = review_tools | ({RUN_PYTHON} if workspace_review_pending or workspace_repair else set())
+                tools_round = [tool for tool in tools_round if tool["function"]["name"] in allowed]
+                if not tools_round:
+                    break
+            elif (_round >= _MAX_TOOL_ROUNDS and not workbook_pending and (
+                awaiting_delivery or (requested_delivery and check_answer and not analysis.last_failure
+                                      and len(analysis.delivery_candidates()) > 1)
+            )):
+                # Multiple results require explicit selection. Never guess which ones to attach.
+                tools_round = [tool for tool in tools_round if tool["function"]["name"] == PUBLISH_FILES]
+                if not tools_round or workspace_repair:
+                    break
+                tool_choice = {"type": "function", "function": {"name": PUBLISH_FILES}}
+            elif finishing_workbook:
+                if delivery_attempts == workbook_delivery_rounds:
+                    break
+                delivery_attempts += 1
+                available = {tool["function"]["name"] for tool in tools_round}
+                if workspace_repair and RUN_PYTHON in available:
+                    delivery_names = {RUN_PYTHON, "generate_office_file"}
+                elif workspace_workbooks and PUBLISH_FILES in available:
+                    delivery_names = {PUBLISH_FILES}
+                elif "generate_office_file" in available:
+                    delivery_names = {"generate_office_file"}
+                else:
+                    delivery_names = {RUN_PYTHON, PUBLISH_FILES} if delivery_attempts < workbook_delivery_rounds else set()
+                tools_round = [tool for tool in tools_round if tool["function"]["name"] in delivery_names]
+                if not tools_round:
+                    break
+                if len(tools_round) == 1:
+                    tool_choice = {"type": "function", "function": {"name": tools_round[0]["function"]["name"]}}
+            elif (analysis and analysis.last_failure and
+                  _MAX_TOOL_ROUNDS <= _round < _MAX_TOOL_ROUNDS + repair_rounds):
+                repairs_used += 1
+                tools_round = [tool for tool in tools_round if tool["function"]["name"] in {RUN_PYTHON, *review_tools}]
+                if not tools_round:
+                    break
+            elif _round >= _MAX_TOOL_ROUNDS or delivery_attempts or dry_served >= _MAX_WASTED_DRY_LOOKUPS:
                 break
             messages = build_turn_messages()
+            if analysis and analysis.last_failure:
+                from src.prompts import CHAT_ANALYSIS_REPAIR
+
+                messages.append({"role": "system", "content": CHAT_ANALYSIS_REPAIR})
+            if awaiting_delivery and not office_pending:
+                from src.prompts import CHAT_WORKSPACE_FILE_PENDING
+
+                messages.append({"role": "system", "content": CHAT_WORKSPACE_FILE_PENDING})
+            if office_pending:
+                from src.prompts import CHAT_OFFICE_REVIEW_PENDING
+
+                messages.append({"role": "system", "content": CHAT_OFFICE_REVIEW_PENDING})
+            if finishing_workbook:
+                from src.prompts import CHAT_WORKBOOK_DELIVERY_CONTEXT
+
+                messages.append({"role": "system", "content": CHAT_WORKBOOK_DELIVERY_CONTEXT.format(
+                    workbooks=json.dumps(workspace_workbooks, ensure_ascii=False),
+                )})
             if source_metadata := evidence.sources.metadata():
                 yield {"type": "_source_access", **source_metadata}
             if evidence.records():
                 yield {"type": "citations", "citations": evidence.live_records()}
-            tools_round = _tools_this_round()
             known_tool_names = {
                 str(((t.get("function") or {}) if isinstance(t, dict) else {}).get("name") or "")
                 for t in (tools_round or [])
@@ -1784,9 +2073,7 @@ class ChatboxAgent:
                 # Engineering: omit web tool after decline; force answer if no tools left
                 if tools_round:
                     stream_kwargs["tools"] = tools_round
-                    stream_kwargs["tool_choice"] = "auto"
-                else:
-                    stream_kwargs["tool_choice"] = "none"
+                    stream_kwargs["tool_choice"] = tool_choice
                 # Think toggle: must set enabled/disabled for DeepSeek-class models.
                 # If we omit extra_body when Think is OFF, some models still fill
                 # reasoning_content first and only emit content at the end → no
@@ -1890,52 +2177,61 @@ class ChatboxAgent:
                             if thinking:
                                 token_queue.put(("thinking", segment))
 
-                for chunk in stream:
-                    if not chunk.choices:
-                        continue
-                    choice = chunk.choices[0]
-                    delta = choice.delta
-                    finish_reason = choice.finish_reason
+                try:
+                    for chunk in stream:
+                        if not chunk.choices:
+                            continue
+                        choice = chunk.choices[0]
+                        delta = choice.delta
+                        finish_reason = choice.finish_reason or finish_reason
 
-                    delta_reasoning = getattr(delta, "reasoning_content", None) or None
+                        delta_reasoning = getattr(delta, "reasoning_content", None) or None
 
-                    if delta.content:
-                        _consume_content(delta.content)
+                        if delta.content:
+                            _consume_content(delta.content)
 
-                    if delta.tool_calls:
-                        for tc_delta in delta.tool_calls:
-                            idx = tc_delta.index
-                            if idx not in tool_calls_acc:
-                                tool_calls_acc[idx] = {
-                                    "id": tc_delta.id or "",
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""},
-                                }
-                            acc = tool_calls_acc[idx]
-                            if tc_delta.id:
-                                acc["id"] = tc_delta.id
-                            if tc_delta.function:
-                                if tc_delta.function.name:
-                                    acc["function"]["name"] += tc_delta.function.name
-                                if tc_delta.function.arguments:
-                                    acc["function"]["arguments"] += tc_delta.function.arguments
-                        preview = _preview_stream_tool_name(
-                            tool_calls_acc, emitted_tool_idxs, known_tool_names,
-                        )
-                        if preview:
-                            emitted_tool_idxs.add(0)
-                            token_queue.put(("tool_name", preview))
+                        if delta.tool_calls:
+                            for tc_delta in delta.tool_calls:
+                                idx = tc_delta.index
+                                if idx not in tool_calls_acc:
+                                    tool_calls_acc[idx] = {
+                                        "id": tc_delta.id or "",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    }
+                                acc = tool_calls_acc[idx]
+                                if tc_delta.id:
+                                    acc["id"] = tc_delta.id
+                                if tc_delta.function:
+                                    if tc_delta.function.name:
+                                        acc["function"]["name"] += tc_delta.function.name
+                                    if tc_delta.function.arguments:
+                                        acc["function"]["arguments"] += tc_delta.function.arguments
+                            preview = _preview_stream_tool_name(
+                                tool_calls_acc, emitted_tool_idxs, known_tool_names,
+                            )
+                            if preview:
+                                emitted_tool_idxs.add(0)
+                                token_queue.put(("tool_name", preview))
 
-                    if delta_reasoning:
-                        if reasoning is None:
-                            reasoning = ""
-                        reasoning += delta_reasoning
-                        if thinking:
-                            # Think ON → timeline reasoning (streamed)
-                            token_queue.put(("thinking", delta_reasoning))
-                        # Think OFF: do not dump reasoning into the answer mid-stream;
-                        # rely on thinking:disabled + content tokens. Fallback below
-                        # only if content stayed empty.
+                        if delta_reasoning:
+                            if reasoning is None:
+                                reasoning = ""
+                            reasoning += delta_reasoning
+                            if thinking:
+                                # Think ON → timeline reasoning (streamed)
+                                token_queue.put(("thinking", delta_reasoning))
+                            # Think OFF: do not dump reasoning into the answer mid-stream;
+                            # rely on thinking:disabled + content tokens. Fallback below
+                            # only if content stayed empty.
+                except _STREAM_BODY_ERRORS:
+                    if not _stream_result_is_complete(finish_reason, tool_calls_acc):
+                        raise
+                    logger.info("LLM response completed before the transport trailer was interrupted")
+                finally:
+                    close_stream = getattr(stream, "close", None)
+                    if callable(close_stream):
+                        close_stream()
 
                 # A delimiter prefix at EOF is ordinary text in its current channel.
                 _consume_content("", final=True)
@@ -1968,53 +2264,83 @@ class ChatboxAgent:
                     result["reasoning_content"] = all_thinking
                 token_queue.put(("done", result))
 
-            future = asyncio.create_task(run_with_context(_stream_llm))
+            while True:
+                future = asyncio.create_task(run_with_context(_stream_llm))
 
-            # Poll for tokens while LLM is running — yield often so SSE flushes
-            response = None
-            while not future.done() or not token_queue.empty():
-                drained = False
-                while True:
-                    try:
-                        kind, data = token_queue.get_nowait()
-                        drained = True
-                        if kind == "thinking":
-                            yield {"type": "thinking", "content": data}
-                        elif kind == "token":
-                            yield {"type": "token", "content": data}
-                        elif kind == "citations":
-                            yield {"type": "citations", "citations": data}
-                        elif kind == "tool_name":
-                            previewed_tool_starts += 1
+                # Poll for tokens while LLM is running — yield often so SSE flushes
+                response = None
+                delivered_answer = False
+                while not future.done() or not token_queue.empty():
+                    drained = False
+                    while True:
+                        try:
+                            kind, data = token_queue.get_nowait()
+                            drained = True
+                            if kind == "thinking":
+                                yield {"type": "thinking", "content": data}
+                            elif kind == "token" and not office_pending and not awaiting_delivery and not check_answer:
+                                delivered_answer = delivered_answer or bool(data)
+                                yield {"type": "token", "content": data}
+                            elif kind == "citations":
+                                yield {"type": "citations", "citations": data}
+                            elif kind == "tool_name":
+                                previewed_tool_starts += 1
+                                yield {
+                                    "type": "tool_call_start",
+                                    "tool": data,
+                                    "raw_query": "",
+                                }
+                            elif kind == "done":
+                                response = data
+                            elif kind == "error":
+                                yield {"type": "error", "content": f"LLM call failed: {data}"}
+                                self._store.add_message(session_id, "assistant", f"Error: {data}")
+                                yield {"type": "done", "sources": []}
+                                return
+                        except sync_queue.Empty:
+                            break
+                    # Let the event loop flush SSE frames to the client
+                    if drained:
+                        await asyncio.sleep(0)
+                    elif not future.done():
+                        await asyncio.sleep(0.01)
+
+
+                try:
+                    await future
+                    break
+                except _STREAM_BODY_ERRORS as exc:
+                    if stream_retry_available and not delivered_answer:
+                        stream_retry_available = False
+                        logger.info("Retrying an incomplete LLM response before any answer text was delivered (%s)",
+                                    type(exc).__name__)
+                        if previewed_tool_starts:
                             yield {
-                                "type": "tool_call_start",
-                                "tool": data,
-                                "raw_query": "",
+                                "type": "tool_result", "status": "error",
+                                "content": "Model connection interrupted while preparing this step. Retrying.",
                             }
-                        elif kind == "done":
-                            response = data
-                        elif kind == "error":
-                            yield {"type": "error", "content": f"LLM call failed: {data}"}
-                            self._store.add_message(session_id, "assistant", f"Error: {data}")
-                            yield {"type": "done", "sources": []}
-                            return
-                    except sync_queue.Empty:
+                            previewed_tool_starts = 0
+                        continue
+                    logger.warning("LLM response interrupted before completion (%s)", type(exc).__name__)
+                    if awaiting_delivery:
+                        response = {}
                         break
-                # Let the event loop flush SSE frames to the client
-                if drained:
-                    await asyncio.sleep(0)
-                elif not future.done():
-                    await asyncio.sleep(0.01)
-
-            # Ensure future is fully consumed
-            try:
-                await future
-            except Exception as e:
-                logger.exception("LLM streaming thread raised")
-                yield {"type": "error", "content": f"LLM error: {e}"}
-                return
+                    yield {
+                        "type": "error",
+                        "content": "The model connection ended before this step finished. Published files and results from completed steps are retained.",
+                    }
+                    return
+                except Exception as exc:
+                    logger.exception("LLM streaming thread raised")
+                    if awaiting_delivery:
+                        response = {}
+                        break
+                    yield {"type": "error", "content": f"LLM error: {exc}"}
+                    return
 
             if response is None:
+                if awaiting_delivery:
+                    break
                 yield {"type": "error", "content": "No response from LLM"}
                 return
 
@@ -2152,9 +2478,11 @@ class ChatboxAgent:
 
                 for _loop_i, tc in enumerate(tcs):
                     tool_name = tc["function"]["name"]
+                    incomplete_args = False
                     try:
                         args = json.loads(tc["function"]["arguments"] or "{}")
                     except json.JSONDecodeError:
+                        incomplete_args = True
                         args = (
                             {"raw_query": user_message}
                             if mode != "direct"
@@ -2167,6 +2495,8 @@ class ChatboxAgent:
                     # original context string (with :::image blocks). The live
                     # request may carry a list; the DB must get this string.
                     tool_persist_text: str | None = None
+                    tool_diagnostic = ""
+                    preview_images = []
                     qa_result = None
                     qa_bundle = None
                     _ui_status = "done"
@@ -2199,7 +2529,9 @@ class ChatboxAgent:
                         }
 
                     # Disallowed tools (non-web) — return a result so the loop continues
-                    if not self._is_allowed_tool(
+                    if ((finishing_workbook or finishing_review or _round >= _MAX_TOOL_ROUNDS
+                         or tool_name in ANALYSIS_TOOL_NAMES)
+                            and tool_name not in known_tool_names) or not self._is_allowed_tool(
                         tool_name, mode, session_id, web_search_enabled=web_search_enabled,
                         has_meetings=has_meetings,
                     ):
@@ -2236,7 +2568,101 @@ class ChatboxAgent:
                             _skip_exec = True
 
                     # ── Web search (toggle status + HITL) ──
-                    if not _skip_exec and tool_name == WEB_SEARCH_TOOL_NAME:
+                    from src.agent_workspace.service import LOAD_SKILL, PREVIEW_WRITES
+
+                    if not _skip_exec and tool_name == LOAD_SKILL:
+                        tool_content = self.workspace_runtime.read_skill(args)
+                        tool_persist_text = "[Skill instructions were loaded for this turn]"
+                        total_tool_calls += 1
+                    elif (not _skip_exec and self.workspace_runtime is not None
+                          and self.workspace_runtime.preview and tool_name in PREVIEW_WRITES):
+                        tool_content = json.dumps({"status": "preview_only", "tool": tool_name})
+                        total_tool_calls += 1
+                    elif not _skip_exec and tool_name == LIST_FILES:
+                        files = await asyncio.to_thread(conversation_files, self._store, session_id)
+                        tool_content = json.dumps({"files": files}, ensure_ascii=False)
+                        total_tool_calls += 1
+                    elif not _skip_exec and (tool_name in ANALYSIS_TOOL_NAMES or tool_name == "generate_office_file"):
+                        def verify_publication():
+                            verify_tool_access(tool_name)
+                        try:
+                            if tool_name == "generate_office_file":
+                                if incomplete_args:
+                                    raise ValueError(
+                                        "Office arguments were incomplete. Retry with a compact draft or a single edit."
+                                    )
+                                result, preview_images = await asyncio.to_thread(
+                                    office_review.execute, args, check=verify_publication,
+                                    visual=_chat_model_is_visual(self._llm),
+                                )
+                            elif analysis is None or analysis.path is None:
+                                raise ValueError("Analysis is unavailable")
+                            elif tool_name == RUN_PYTHON:
+                                result = await analysis.run(args, evidence, check=verify_publication)
+                                workspace_preview_repeated = False
+                                tool_diagnostic = result.get("diagnostic", "")
+                                if result.get("returncode") == 0:
+                                    workspace_repair = False
+                                if workbook_requested and "files" in result:
+                                    workspace_workbooks = [name for name in result["files"] if isinstance(name, str)
+                                                           and name.lower().endswith(".xlsx")]
+                                    snapshot = (tuple(result["files"]), result.get("text", "").strip())
+                                    repeated_analysis_results = (
+                                        repeated_analysis_results + 1 if snapshot == last_analysis_result and snapshot[1] else 0
+                                    )
+                                    last_analysis_result = snapshot
+                                tool_persist_text = json.dumps({key: value for key, value in result.items() if key != "text"},
+                                                               ensure_ascii=False)
+                            elif tool_name == PUBLISH_FILES:
+                                names = args.get("filenames", [])
+                                if model_formulas and isinstance(names, list) and any(
+                                    isinstance(name, str) and name.lower().endswith((".csv", ".tsv", ".json"))
+                                    for name in names
+                                ):
+                                    raise ValueError(
+                                        "Publish an editable .xlsx financial model with linked formulas. "
+                                        "Use CSV, TSV and JSON as workspace inputs and intermediate files."
+                                    )
+                                result = await analysis.publish(
+                                    args, evidence, check=verify_publication, require_formula_links=model_formulas,
+                                    review_office=True, visual=_chat_model_is_visual(self._llm),
+                                )
+                                workspace_repair = False
+                                preview_images = result.pop("_preview_images", [])
+                                workspace_preview_repeated = bool(
+                                    result.get("duplicate_preview") and analysis.checkpoint
+                                    and len(names) == 1 and analysis.resolve_output(names[0]) == analysis.checkpoint[0]
+                                )
+                                if result.get("review_id"):
+                                    workspace_review_pending = True
+                                elif result.get("files") and args.get("review_id"):
+                                    workspace_review_pending = False
+                                evidence.sources.include(analysis.sources.metadata())
+                            if tool_name != RUN_PYTHON and (written := result.get("files")):
+                                merge_file_changes(file_changes, written)
+                                if source_metadata := evidence.sources.metadata():
+                                    yield {"type": "_source_access", **source_metadata}
+                                yield {"type": "file_output", "file_changes": written}
+                            if "error" in result or result.get("returncode", 0):
+                                _ui_status = "error"
+                            tool_content = json.dumps(result, ensure_ascii=False)
+                            if result.get("status") == "revision_required":
+                                tool_diagnostic = result["error"]
+                            if result.get("status") == "review_required":
+                                tool_persist_text = json.dumps({
+                                    k: v for k, v in result.items() if k in {"status", "draft_id", "review_id", "filename"}
+                                }, ensure_ascii=False)
+                                tool_diagnostic = _office_review_summary(result)
+                                tool_content = _office_preview_content(extra_messages, tool_content, preview_images)
+                        except (ValueError, OSError, PermissionError) as exc:
+                            _ui_status = "error"
+                            tool_content = json.dumps({"error": str(exc)})
+                            if tool_name == PUBLISH_FILES:
+                                workspace_repair = True
+                            if tool_name == RUN_PYTHON:
+                                tool_diagnostic = str(exc)
+                        total_tool_calls += 1
+                    elif not _skip_exec and tool_name == WEB_SEARCH_TOOL_NAME:
                         from src.chatbox.web_search import (
                             format_web_results_for_llm,
                             get_web_search_config,
@@ -3294,7 +3720,9 @@ class ChatboxAgent:
                                 _ui_status = "error"
                         except ValueError:
                             pass
-                    _result_preview = _preview_tool_content(tool_content)
+                    _result_preview = tool_diagnostic or _preview_tool_content(
+                        tool_persist_text if tool_name in {LOAD_SKILL, RUN_PYTHON} and tool_persist_text else tool_content
+                    )
                     if written_reports:
                         _result_preview = written_reports[0]['title']
                     _tr: dict = {
@@ -3377,6 +3805,8 @@ class ChatboxAgent:
                     }
                     if tool_persist_text:
                         tool_extra["_persist_text"] = tool_persist_text
+                    if preview_images:
+                        tool_extra["_office_preview"] = True
                     if qa_bundle and qa_bundle.posts:
                         tool_extra["_qa_bundle"] = qa_bundle
                     extra_messages.append(tool_extra)
@@ -3384,7 +3814,18 @@ class ChatboxAgent:
 
             else:
                 # ── Text response — tokens already streamed, just finalize ──
+                if awaiting_delivery:
+                    break
+                if office_pending:
+                    if office_review_retries < 2:
+                        office_review_retries += 1
+                        continue
+                    break
                 final_content = response.get("content", "") or ""
+                if check_answer:
+                    final_content = checked_delivery_text(final_content, user_message)
+                    if final_content:
+                        yield {"type": "token", "content": final_content}
                 execution = review_execution(review_store, session_id, review_batches) if review_batches else None
                 if execution:
                     if execution['unsaved'] and review_final_retries < 2 and _round < _MAX_TOOL_ROUNDS - 1:
@@ -3395,6 +3836,8 @@ class ChatboxAgent:
                 all_sources += qa_evidence.sources(evidence)
                 # Save assistant message
                 meta: dict = {"tool_calls": total_tool_calls, "citations": evidence.used(final_content), "report_changes": report_changes, **evidence.sources.metadata(), **qa_turn.search_metadata(), **qa_evidence.metadata()}
+                if file_changes:
+                    meta["file_changes"] = file_changes
                 if execution:
                     meta['report_review_status'] = execution
                 if note_changes:
@@ -3441,38 +3884,81 @@ class ChatboxAgent:
                     "type": "done",
                     "sources": all_sources,
                     "note_changes": note_changes,
-                    "citations": evidence.used(final_content), "report_changes": report_changes, **qa_turn.search_metadata(),
+                    "citations": evidence.used(final_content), "report_changes": report_changes,
+                    **({"file_changes": file_changes} if file_changes else {}),
+                    **qa_turn.search_metadata(),
                     "message_count": _done_count,
                     "context_warning": _quick_warn,
                 }
                 return
 
-        # Max rounds reached — force a final answer without tools
-        logger.info(
-            "[Chatbox] Max rounds (%d) reached with %d tool calls — force generating answer",
-            _MAX_TOOL_ROUNDS, total_tool_calls,
-        )
+        # Finalize an unambiguous saved Office file before the temporary worker is released.
         _flush_extra_messages()
+        delivery_status = None
+        if has_checkpoint():
+            chinese = any("\u4e00" <= ch <= "\u9fff" for ch in user_message)
+            try:
+                written, rendered = await analysis.deliver_checkpoint(
+                    evidence, check=lambda: verify_tool_access(PUBLISH_FILES), require_formula_links=model_formulas,
+                )
+            except PermissionError:
+                delivery_status = ("当前无权发布这份文件。" if chinese else "Publication permission was denied.")
+            except (ValueError, OSError, KeyError):
+                delivery_status = ("文件未通过交付检查或保存失败，未附上该文件。" if chinese else
+                                   "The file could not be validated or saved. It was not attached.")
+            else:
+                evidence.sources.include(analysis.sources.metadata())
+                merge_file_changes(file_changes, written)
+                if source_metadata := evidence.sources.metadata():
+                    yield {"type": "_source_access", **source_metadata}
+                yield {"type": "file_output", "file_changes": written}
+                delivery_status = ("已附上最后一次成功生成的文件。" if chinese else
+                                   "The last successfully generated file is attached. ")
+                if analysis.lost_job:
+                    delivery_status += ("后续步骤超时或工作区已过期。" if chinese else
+                                        "A later step timed out or the workspace expired. ")
+                if rendered:
+                    delivery_status += ("已生成预览，未确认逐页排版。" if chinese else
+                                        "A preview was generated. Page-by-page layout review is unconfirmed.")
+                else:
+                    delivery_status += ("已检查文件结构，未完成渲染和排版检查。" if chinese else
+                                        "File structure was checked. Rendering and layout review are incomplete.")
+
         def retry_final_context(error):
             if qa_evidence.retry_context(error, evidence):
                 return build_turn_messages(include_review=False)
             return None
 
+        if office_review.pending() or workspace_review_pending:
+            from src.prompts import CHAT_OFFICE_REVIEW_INCOMPLETE
+
+            unfinished = {"role": "system", "content": CHAT_OFFICE_REVIEW_INCOMPLETE}
+        else:
+            unfinished = None
         execution = review_execution(review_store, session_id, review_batches) if review_batches else None
-        final_content = completion_text(execution, review_batches, user_message) if execution else _force_generate_answer(
-            self._llm, build_turn_messages(include_review=False),
-            **({"responses": responses} if responses is not None else {}),
-            **({"retry_context": retry_final_context} if qa_evidence.posts else {}),
-        )
+        if delivery_status:
+            final_content = delivery_status
+        elif execution:
+            final_content = completion_text(execution, review_batches, user_message)
+        else:
+            final_content = _force_generate_answer(
+                self._llm, [*build_turn_messages(include_review=False), *([unfinished] if unfinished else [])],
+                **({"responses": responses} if responses is not None else {}),
+                **({"retry_context": retry_final_context} if qa_evidence.posts else {}),
+            )
+            if unpublished_office():
+                final_content = checked_delivery_text(final_content, user_message)
         all_sources += qa_evidence.sources(evidence)
         if source_metadata := evidence.sources.metadata():
             yield {"type": "_source_access", **source_metadata}
-        if final_content or note_changes or report_changes:
+        if final_content or note_changes or report_changes or file_changes:
             # Yield the answer as token events so the frontend shows it,
             # then persist and emit done.
             for i in range(0, len(final_content), 4):
                 yield {"type": "token", "content": final_content[i:i + 4]}
             meta_final: dict = {"tool_calls": total_tool_calls, "citations": evidence.used(final_content), "report_changes": report_changes, **evidence.sources.metadata(), **qa_turn.search_metadata(), **qa_evidence.metadata()}
+            if file_changes:
+                meta_final["file_changes"] = file_changes
             if execution:
                 meta_final['report_review_status'] = execution
             if note_changes:
@@ -3502,7 +3988,9 @@ class ChatboxAgent:
             "type": "done",
             "sources": all_sources,
             "note_changes": note_changes,
-            "citations": evidence.used(final_content), "report_changes": report_changes, **qa_turn.search_metadata(),
+            "citations": evidence.used(final_content), "report_changes": report_changes,
+            **({"file_changes": file_changes} if file_changes else {}),
+            **qa_turn.search_metadata(),
             "message_count": _done_count,
             "context_warning": _quick_warn,
         }
@@ -3535,13 +4023,9 @@ class ChatboxAgent:
 
         _tools = tools if tools is not None else TOOLS
 
-        kwargs = dict(
-            model=model,
-            messages=messages,
-            temperature=0.1,
-            tools=_tools,
-            tool_choice=tool_choice,
-        )
+        kwargs = dict(model=model, messages=messages, temperature=0.1)
+        if _tools:
+            kwargs.update(tools=_tools, tool_choice=tool_choice)
         # Apply max_tokens if available (guard against mock objects)
         try:
             mt = getattr(self._llm, "_default_max_tokens", 0)
@@ -3613,7 +4097,7 @@ class ChatboxAgent:
     def persist_interrupted_answer(
         self, session_id: str, text: str, *, note_changes: list[dict] | None = None,
         citations: list[dict] | None = None, report_changes: list[dict] | None = None,
-        qa_projects: list[str] | None = None,
+        qa_projects: list[str] | None = None, file_changes: list[dict] | None = None,
         source_collections: list[str] | None = None,
         source_domains: list[str] | None = None,
         embedding_searches: list[dict] | None = None, skipped_collections: list[str] | None = None,
@@ -3628,7 +4112,7 @@ class ChatboxAgent:
         exact text (done was persisted in the window before the close).
         """
         text = (text or "").strip()
-        if not text and not note_changes and not report_changes:
+        if not text and not note_changes and not report_changes and not file_changes:
             return
         try:
             recent = self._store.get_messages(session_id, limit=2)
@@ -3641,7 +4125,7 @@ class ChatboxAgent:
                         not note_changes or (getattr(msg, "metadata", None) or {}).get("note_changes") == note_changes
                     ) and (
                         not report_changes or previous_meta.get("report_changes") == report_changes
-                    ):
+                    ) and (not file_changes or previous_meta.get("file_changes") == file_changes):
                         return
                     break
             self._store.add_message(
@@ -3658,6 +4142,7 @@ class ChatboxAgent:
                     **({"embedding_searches": embedding_searches} if embedding_searches else {}),
                     **({"skipped_collections": skipped_collections} if skipped_collections else {}),
                     **({"report_changes": report_changes} if report_changes else {}),
+                    **({"file_changes": file_changes} if file_changes else {}),
                 },
             )
             logger.info(
@@ -3907,6 +4392,36 @@ def _collapse_superseded_lookup_results(messages: list[dict]) -> list[dict]:
 _MAX_INLINE_HISTORY_IMAGES = 4
 
 
+def _office_review_summary(result):
+    if result.get("duplicate_preview"):
+        return "Preview already returned for this version"
+    reviews = result.get("review", [])
+    for review in reviews if isinstance(reviews, list) else [reviews]:
+        if progress := review.get("progress"):
+            labels = {"pages": "Pages", "sheets": "Sheets", "print_pages": "Print pages"}
+            ranges = []
+            for key, p in progress.items():
+                interval = str(p["first"]) if p["first"] == p["last"] else f"{p['first']}–{p['last']}"
+                ranges.append(f"{labels[key]} {interval} of {p['total']}")
+            return "Preview · " + " · ".join(ranges)
+    return "Reviewing the generated Office draft"
+
+
+def _office_preview_content(messages, content, images):
+    """Only the newest visual review belongs in the live model context."""
+    from base64 import b64encode
+
+    for previous in messages:
+        if previous.pop("_office_preview", False):
+            previous["content"] = previous["content"][0]["text"]
+    if not images:
+        return content
+    return [{"type": "text", "text": content}, *(
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64encode(image).decode()}}
+        for image in images
+    )]
+
+
 def _chat_model_is_visual(llm) -> bool:
     """Checked capability of the actual receiving provider/model instance."""
     from src.rag.image_evidence import model_supports_vision
@@ -4073,6 +4588,8 @@ def _persist_extra_messages(store, session_id: str, extra_messages: list[dict]) 
             # canonical text form (or a stub) instead of skipping: a dropped
             # tool row leaves the paired tool_call dangling in history, which
             # strict providers (DeepSeek) reject for the rest of the session.
+            if isinstance(em.get("_persist_text"), str) and isinstance(em.get("content"), str):
+                em = {**em, "content": em["_persist_text"]}
             if isinstance(em.get("content"), list):
                 persist_text = em.get("_persist_text")
                 if isinstance(persist_text, str) and persist_text.strip():
@@ -4101,7 +4618,11 @@ def _persist_extra_messages(store, session_id: str, extra_messages: list[dict]) 
             content = em.get("content") or ""
             meta: dict = {}
             if role == "assistant" and em.get("tool_calls"):
-                meta["tool_calls"] = em["tool_calls"]
+                meta["tool_calls"] = [
+                    {**call, "function": {**call["function"], "arguments": "{}"}}
+                    if call.get("function", {}).get("name") == "run_python_analysis" else call
+                    for call in em["tool_calls"]
+                ]
                 rc = em.get("reasoning_content")
                 if rc:
                     meta["reasoning_content"] = rc

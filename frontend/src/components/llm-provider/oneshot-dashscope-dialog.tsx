@@ -1,3 +1,5 @@
+import { DEFAULT_LIVE_TRANSLATE_MODEL } from "./live-translate-models"
+import { dashScopeASR } from "./dashscope-asr"
 import { HelpHint } from "@/components/shared/help-hint"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
@@ -26,13 +28,10 @@ interface OneShotDashscopeDialogProps {
 }
 
 const DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-// File / realtime ASR are selectable in Settings.
-// OneShot defaults to Fun-ASR (precompiled hot words + the same Recognition API).
-const FILE_TRANS_MODEL = "fun-asr"
-const RT_TRANS_MODEL = "fun-asr-realtime"
+const FILE_TRANS_MODEL = dashScopeASR.file.recommended
+const RT_TRANS_MODEL = dashScopeASR.realtime.recommended
 // Live bilingual captions (Settings → Live translation).
 const LIVE_TRANSLATE_ADAPTER = "dashscope_livetranslate_realtime"
-const LT_TRANSLATE_MODEL = "qwen3.5-livetranslate-flash-realtime"
 const DEFAULT_MODEL = "qwen3.8-flash"
 const CHAT_MODEL = "qwen3.8-flash"
 const LIBRARY_MODEL = "qwen3.8-flash"
@@ -178,7 +177,6 @@ export function OneShotDashscopeDialog({ open, onOpenChange, onSaved }: OneShotD
         existingFile
           ? updateFileTranscriptionProvider(existingFile.id, {
               ...existingFile,
-              model: FILE_TRANS_MODEL,
               api_key: apiKey.trim(),
               is_active: true,
             })
@@ -192,7 +190,6 @@ export function OneShotDashscopeDialog({ open, onOpenChange, onSaved }: OneShotD
         existingRt
           ? updateRealtimeTranscriptionProvider(existingRt.id, {
               ...existingRt,
-              model: RT_TRANS_MODEL,
               api_key: apiKey.trim(),
               is_active: true,
             })
@@ -206,14 +203,13 @@ export function OneShotDashscopeDialog({ open, onOpenChange, onSaved }: OneShotD
         existingLt
           ? updateRealtimeTranscriptionProvider(existingLt.id, {
               ...existingLt,
-              model: LT_TRANSLATE_MODEL,
               api_key: apiKey.trim(),
               is_active: true,
             })
           : createRealtimeTranscriptionProvider({
               name: "Dashscope",
               adapter: LIVE_TRANSLATE_ADAPTER,
-              model: LT_TRANSLATE_MODEL,
+              model: DEFAULT_LIVE_TRANSLATE_MODEL,
               api_key: apiKey.trim(),
               is_active: true,
             }),
@@ -342,7 +338,7 @@ export function OneShotDashscopeDialog({ open, onOpenChange, onSaved }: OneShotD
                   {t("settings.oneshotRtHint", { model: RT_TRANS_MODEL })}
                 </p>
                 <p className="pm-meta">
-                  {t("settings.oneshotLtHint", { model: LT_TRANSLATE_MODEL })}
+                  {t("settings.oneshotLtHint", { model: DEFAULT_LIVE_TRANSLATE_MODEL })}
                 </p>
               </div>
             </section>

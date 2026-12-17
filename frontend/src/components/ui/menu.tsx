@@ -2,7 +2,7 @@ import * as React from "react"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { cn } from "@/lib/utils"
-import { Check } from "lucide-react"
+import { Check, Minus } from "lucide-react"
 import { placeConnectedMenu, placeFloatingMenu } from "@/lib/menu-position"
 import { MENU_DURATION, useMenuPresence } from "@/hooks/use-menu-presence"
 
@@ -440,8 +440,10 @@ function MenuItemDescription({
   )
 }
 
-function MenuCheck({ checked = true }: { checked?: boolean }) {
-  return <span className="sd-menu-check" data-checked={checked || undefined} aria-hidden="true">{checked && <Check size={13} strokeWidth={2.2} />}</span>
+function MenuCheck({ checked = true, mixed = false }: { checked?: boolean; mixed?: boolean }) {
+  return <span className="sd-menu-check" data-checked={checked || mixed || undefined} aria-hidden="true">
+    {mixed ? <Minus size={13} strokeWidth={2.2} /> : checked && <Check size={13} strokeWidth={2.2} />}
+  </span>
 }
 
 function MenuSeparator({ className, ...props }: React.ComponentProps<"div">) {

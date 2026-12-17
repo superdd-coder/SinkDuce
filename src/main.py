@@ -197,13 +197,29 @@ async def lifespan(app: FastAPI):
     from src.meeting.embedding_index import watch_connections
     meeting_embedding_watch = asyncio.create_task(watch_connections())
     qa_index_watch = asyncio.create_task(watch_pending())
+
+    async def reap_previews():
+        import sqlite3
+        from src.agent_workspace.preview_store import preview_store
+
+        while True:
+            try:
+                await asyncio.to_thread(preview_store().reap)
+                if services.session_store is not None:
+                    await asyncio.to_thread(services.session_store.reap_analysis_states)
+            except (OSError, sqlite3.Error):
+                logger.warning("Workspace cleanup will retry")
+            await asyncio.sleep(120)
+
+    preview_watch = asyncio.create_task(reap_previews())
     try:
         async with _mcp_lifespan():
             yield
     finally:
         qa_index_watch.cancel()
         meeting_embedding_watch.cancel()
-        await asyncio.gather(qa_index_watch, meeting_embedding_watch, return_exceptions=True)
+        preview_watch.cancel()
+        await asyncio.gather(qa_index_watch, meeting_embedding_watch, preview_watch, return_exceptions=True)
         await _staging_store.stop()
         await task_manager.stop()
         stop_sysaudio_watchdog()
@@ -333,12 +349,14 @@ from src.pairing.routes import router as pairing_router
 from src.notes.routes import router as notes_router
 from src.qa.routes import router as qa_router
 from src.api.routes.sessions import router as sessions_router
+from src.api.routes.agent_workspace import router as agent_workspace_router
 from src.api.routes.chat_attachments import router as chat_attachments_router
 from src.reports.routes import router as chat_reports_router
 from src.mcp.staging_routes import router as mcp_staging_router
 
 app.include_router(mcp_staging_router, prefix="/api")
 app.include_router(sessions_router, prefix="/api")
+app.include_router(agent_workspace_router, prefix="/api")
 app.include_router(chat_attachments_router, prefix="/api")
 app.include_router(chat_reports_router, prefix="/api")
 app.include_router(query_router, prefix="/api")

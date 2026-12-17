@@ -1,4 +1,4 @@
-"""Event reducer for DashScope LiveTranslate (qwen3.5-livetranslate-flash-realtime).
+"""Event reducer for DashScope LiveTranslate bilingual captions.
 
 Turns the model's server events into the meeting module's
 ``on_segment(segment, is_final, key)`` protocol, pairing each source
@@ -12,8 +12,7 @@ Pairing contract (from the LiveTranslate server-events doc):
     only explicit link between the two streams.
   - Timestamps only exist on the VAD events (``audio_start_ms`` /
     ``audio_end_ms``); transcription/translation events carry none.
-  - Streaming events expose ``text`` (confirmed) + ``stash`` (tentative,
-    may be revised later).
+  - 3.8 appends deltas, earlier models replace confirmed text + tentative stash.
 
 Because simultaneous interpretation starts translating before the source
 utterance finishes, a turn is only ``is_final`` once BOTH the source
@@ -47,10 +46,11 @@ class _Turn:
     """One bilingual caption block, keyed by the ASR item id."""
 
     __slots__ = ("key", "start", "end", "text", "stash", "translation",
-                 "trans_stash", "asr_final", "trans_final")
+                 "trans_stash", "asr_final", "trans_final", "speaker_id")
 
     def __init__(self, key: str, start: float, end: float):
         self.key = key
+        self.speaker_id: str | None = None
         self.start = start
         self.end = end
         self.text = ""
@@ -108,6 +108,14 @@ class LiveTranslateEventReducer:
 
     def _on_speech_started(self, event: dict) -> None:
         ms = event.get("audio_start_ms")
+        if event.get("item_id"):
+            # Speakers may overlap. Each item owns its timing and identity.
+            turn = self._turn_for_asr(event["item_id"])
+            if ms is not None:
+                turn.start = turn.end = float(ms) / 1000.0
+            if event.get("speaker_id") is not None:
+                turn.speaker_id = str(event["speaker_id"])
+            return
         self._cur_start_ms = float(ms) if ms is not None else None
         self._open_keys = []
 
@@ -116,12 +124,13 @@ class LiveTranslateEventReducer:
         if ms is None:
             return
         end_s = float(ms) / 1000.0
-        for key in self._open_keys:
+        item_id = event.get("item_id")
+        for key in ([item_id] if item_id else self._open_keys):
             turn = self._turns.get(key)
             if turn is not None:
                 turn.end = end_s
         self._last_end_s = max(self._last_end_s, end_s)
-        self._open_keys = []
+        self._open_keys = [k for k in self._open_keys if item_id and k != item_id]
 
     # -- item linkage ----------------------------------------------------------
 
@@ -136,17 +145,21 @@ class LiveTranslateEventReducer:
 
     def _on_asr_text(self, event: dict) -> None:
         turn = self._turn_for_asr(event.get("item_id"))
-        if turn is None:
+        if turn is None or turn.asr_final:
             return
-        turn.text = (event.get("text") or "").strip()
-        turn.stash = (event.get("stash") or "").strip()
+        if "delta" in event:
+            # Spaces between words may be part of either neighbouring delta.
+            turn.text += event["delta"] or ""
+        else:
+            turn.text = (event.get("text") or "").strip()
+            turn.stash = (event.get("stash") or "").strip()
         self._emit(turn, False)
 
     def _on_asr_completed(self, event: dict) -> None:
         turn = self._turn_for_asr(event.get("item_id"))
-        if turn is None:
+        if turn is None or turn.asr_final:
             return
-        turn.text = (event.get("transcript") or event.get("text") or "").strip()
+        turn.text = (event.get("transcript") or event.get("text") or turn.text).strip()
         turn.stash = ""
         turn.asr_final = True
         self._emit(turn, turn.final)
@@ -155,17 +168,20 @@ class LiveTranslateEventReducer:
 
     def _on_trans_text(self, event: dict) -> None:
         turn = self._turn_for_translation(event.get("item_id"))
-        if turn is None:
+        if turn is None or turn.trans_final:
             return
-        turn.translation = (event.get("text") or "").strip()
-        turn.trans_stash = (event.get("stash") or "").strip()
+        if "delta" in event:
+            turn.translation += event["delta"] or ""
+        else:
+            turn.translation = (event.get("text") or "").strip()
+            turn.trans_stash = (event.get("stash") or "").strip()
         self._emit(turn, False)
 
     def _on_trans_done(self, event: dict) -> None:
         turn = self._turn_for_translation(event.get("item_id"))
-        if turn is None:
+        if turn is None or turn.trans_final:
             return
-        turn.translation = (event.get("text") or event.get("transcript") or "").strip()
+        turn.translation = (event.get("text") or event.get("transcript") or turn.translation).strip()
         turn.trans_stash = ""
         turn.trans_final = True
         self._emit(turn, turn.final)
@@ -207,7 +223,7 @@ class LiveTranslateEventReducer:
             start=turn.start,
             end=turn.end,
             text=text,
-            speaker_id=None,
+            speaker_id=turn.speaker_id,
             translation=turn.display_translation() or None,
         )
         self._on_segment(segment, is_final, turn.key)
@@ -217,7 +233,9 @@ class LiveTranslateEventReducer:
         _EVT_SPEECH_STOPPED: _on_speech_stopped,
         _EVT_ITEM_CREATED: _on_item_created,
         _EVT_ASR_TEXT: _on_asr_text,
+        "conversation.item.input_audio_transcription.delta": _on_asr_text,
         _EVT_ASR_COMPLETED: _on_asr_completed,
         _EVT_TRANS_TEXT: _on_trans_text,
+        "response.text.delta": _on_trans_text,
         _EVT_TRANS_DONE: _on_trans_done,
     }

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.config import TranscriptionProviderConfig
+from src.meeting.transcription import dashscope_models as catalog
 from src.meeting.models import TranscriptSegment
 from src.meeting.transcription.base import RealtimeTranscriptionProvider
 from src.meeting.transcription.registry import realtime_transcription_registry
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_WS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 MODEL_FUN_ASR_REALTIME = "fun-asr-realtime"
 MODEL_QWEN_REALTIME = "qwen-audio-3.0-asr-flash-streaming"
-ALLOWED_REALTIME_MODELS = (MODEL_FUN_ASR_REALTIME, MODEL_QWEN_REALTIME)
+ALLOWED_REALTIME_MODELS = (*catalog.choices("realtime"), MODEL_QWEN_REALTIME)
 _DEFAULT_REALTIME_MODEL = MODEL_FUN_ASR_REALTIME
 
 
@@ -158,7 +159,7 @@ def _build_instant_vocabulary(hot_words: list | None) -> dict[str, int] | None:
 def resolve_realtime_model(model: str | None) -> str:
     """Normalize provider config model to an allowed DashScope realtime ASR id."""
     m = (model or "").strip()
-    if m in ALLOWED_REALTIME_MODELS:
+    if catalog.profile("realtime", m):
         return m
     if m:
         logger.warning(
@@ -182,11 +183,11 @@ class DashScopeRealtimeTranscription(RealtimeTranscriptionProvider):
 
     Model is selected via ``config.model``:
       - ``fun-asr-realtime`` (default) — precompiled hot words via VocabularyService
-      - ``qwen-audio-3.0-asr-flash-streaming`` — instant ``vocabulary`` dict
+      - Qwen-Audio Streaming — instant ``vocabulary`` dict
 
     Both share the same Recognition WebSocket API. Instant hot words are
     Qwen-only; Fun-ASR accepts one ``language_hints`` value.
-    Semantic sentence segmentation is always enabled (better for meetings).
+    Only profiles supporting semantic punctuation request it explicitly.
     """
 
     supports_hot_words = True
@@ -202,19 +203,18 @@ class DashScopeRealtimeTranscription(RealtimeTranscriptionProvider):
         {"code": "id", "label": "Indonesian"},
         {"code": "ms", "label": "Malay"},
     ]
-    SUPPORTED_MODELS = [
-        {"value": MODEL_FUN_ASR_REALTIME, "label": "fun-asr-realtime (FunASR cloud)"},
-        {"value": MODEL_QWEN_REALTIME, "label": "qwen-audio-3.0-asr-flash-streaming"},
-    ]
+    SUPPORTED_MODELS = [{"value": m, "label": m} for m in catalog.choices("realtime")]
 
     @classmethod
     def max_language_hints(cls, model: str | None = None) -> int:
-        return 4 if resolve_realtime_model(model) == MODEL_QWEN_REALTIME else 1
+        return catalog.profile("realtime", resolve_realtime_model(model)).hints
 
     def __init__(self, config: TranscriptionProviderConfig):
         _require_dashscope()
         self._api_key = config.api_key
         self._model = resolve_realtime_model(config.model)
+        self._profile = catalog.profile("realtime", self._model)
+        self._keep_dialect = self._profile.supports_keep_dialect and config.keep_dialect
         self._base_ws_url = _DEFAULT_WS_URL
         self._recognition: Any | None = None
         self._vocab_id: str | None = None
@@ -227,7 +227,7 @@ class DashScopeRealtimeTranscription(RealtimeTranscriptionProvider):
 
     def _uses_instant_vocabulary(self) -> bool:
         """Qwen supports instant vocabulary; Fun-ASR uses VocabularyService."""
-        return self._model == MODEL_QWEN_REALTIME
+        return self._profile.instant_words
 
     def _create_vocabulary(self, hot_words: list) -> str | None:
         """Return a cloud hot-words vocabulary ID for this model + word set.
@@ -349,7 +349,6 @@ class DashScopeRealtimeTranscription(RealtimeTranscriptionProvider):
             translation_target: Ignored — plain ASR adapter. Live translation
                 is handled by ``DashScopeLiveTranslateRealtime``.
         """
-        dashscope.api_key = self._api_key
         dashscope.base_websocket_api_url = self._base_ws_url
 
         callback = _RealtimeCallback(on_segment, self._notify_lost)
@@ -358,11 +357,13 @@ class DashScopeRealtimeTranscription(RealtimeTranscriptionProvider):
             "model": self._model,
             "format": "pcm",
             "sample_rate": 16000,
-            # Semantic segmentation: better for meeting / long-form speech
-            # than pure VAD silence thresholds.
-            "semantic_punctuation_enabled": True,
+            "api_key": self._api_key,
             "callback": callback,
         }
+        if self._profile.semantic_punctuation:
+            recognition_kwargs["semantic_punctuation_enabled"] = True
+        if self._keep_dialect:
+            recognition_kwargs["keep_dialect"] = True
 
         vocab_note = 0
         vocab_cache_key: str | None = None
@@ -395,7 +396,7 @@ class DashScopeRealtimeTranscription(RealtimeTranscriptionProvider):
             start_kwargs["language_hints"] = clipped
 
         logger.info(
-            "Starting realtime transcription: model=%s semantic_punctuation=True "
+            "Starting realtime transcription: model=%s "
             "vocab=%s start_kwargs=%s",
             self._model,
             vocab_note,
@@ -493,7 +494,7 @@ class _RealtimeCallback:
     The SDK wraps each sentence event as:
         result.output = {"sentence": [sentence_dict]}
     where sentence_dict has: text, begin_time, end_time, speaker_id, sentence_id.
-    A sentence is final when end_time is not None. The same sentence_id is
+    Prefer sentence_end, falling back to end_time for earlier models. The same sentence_id is
     sent multiple times as the SDK refines end_time and speaker_id.
     """
 
@@ -555,17 +556,7 @@ class _RealtimeCallback:
                 end_ms = float(sent.get("end_time", 0) or 0)
                 speaker_id = sent.get("speaker_id")
                 sentence_id = sent.get("sentence_id")
-                # DashScope signals sentence end by having end_time set
-                is_final = sent.get("end_time") is not None
-
-                # DEBUG: log every event so we can verify the SDK actually
-                # returns speaker_id when diarization is enabled.
-                print(
-                    f"[Realtime-Event] text={text[:60]!r} "
-                    f"speaker_id={speaker_id!r} sentence_id={sentence_id!r} "
-                    f"is_final={is_final} start={start_ms} end={end_ms}",
-                    flush=True,
-                )
+                is_final = sent.get("sentence_end", sent.get("end_time") is not None)
 
                 segment = TranscriptSegment(
                     start=start_ms / 1000.0,

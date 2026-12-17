@@ -49,7 +49,7 @@ function _cacheAddLastNoteChanges(sid: string, changes: unknown) {
   }
 }
 function _applyArtifacts(sid: string, active: boolean, data: Record<string, unknown>) {
-  if (![data.citations, data.report_changes, data.skipped_collections, data.embedding_searches].some(Array.isArray)) return
+  if (![data.citations, data.report_changes, data.file_changes, data.skipped_collections, data.embedding_searches].some(Array.isArray)) return
   if (active) useAppStore.getState().addLastMessageArtifacts(data)
   else {
     const messages = [...(_getCachedMessages(sid) ?? [])]
@@ -78,7 +78,7 @@ export function useStreamChat() {
   // and would re-render every consumer of this hook (ChatInput, etc.).
   // Read actions/state via getState() inside sendMessage / stopGeneration.
 
-  const streamTurn = async (sid: string, { content, attachments, comments, config }: ChatTurn): Promise<boolean> => {
+  const streamTurn = async (sid: string, { content, attachments, comments, config, skills }: ChatTurn): Promise<boolean> => {
     const store = useAppStore.getState()
     const reviews = reviewRequests(comments)
 
@@ -118,7 +118,8 @@ export function useStreamChat() {
 
     try {
       const userId = newId()
-      const user: Message = { id: userId, role: "user", content, attachments, reportReviews: reviewSnapshots(comments, content) }
+      const user: Message = { id: userId, role: "user", content, attachments,
+        metaInfo: { skills, agent: config.agent_id ? { id: config.agent_id } : undefined }, reportReviews: reviewSnapshots(comments, content) }
       const assistant: Message = { id: newId(), role: "assistant", content: "", isStreaming: true }
       if (_isActive(sid)) {
         store.addMessage(user)
@@ -150,8 +151,9 @@ export function useStreamChat() {
           ...(reviews.length ? {report_reviews: reviews} : {}),
           thinking: config.thinking,
           collections: config.collections,
-          provider_id: config.provider_id || undefined,
-          model: config.model || undefined,
+          ...(config.agent_id ? { agent_id: config.agent_id } : {
+            provider_id: config.provider_id || undefined, model: config.model || undefined,
+          }),
           web_search_enabled: config.web_search,
         },
         controller.signal,
@@ -219,8 +221,7 @@ export function useStreamChat() {
         const chunk = thinkingBuf
         thinkingBuf = ""
         if (!_ownsStream(sid, controller)) return
-        // Inactive sessions drop thinking, matching the previous per-event behavior
-        if (_isActive(sid)) appendTimelineThinking(chunk)
+        appendTimelineThinking(chunk, sid)
       }
       flushThinkingBufNow = flushThinkingBuf
       const queueThinkingToken = (text: string) => {
@@ -265,41 +266,38 @@ export function useStreamChat() {
                 break
 
               case "tool_call_start":
-                if (active) {
-                  // Close the streaming thinking block before the tool block lands
-                  flushThinkingBufNow()
-                  flushAnswerTokensNow()
-                  flushLastMessageToThinking()
-                  startTimelineTool({
-                    tool: String(data.tool || ""),
-                    raw_query: String(data.raw_query || data.query || ""),
-                    source_type: data.source_type ? String(data.source_type) : undefined,
-                  })
-                  // create_note writes the whole note body as tool arguments —
-                  // the confirm card only fires after that round completes.
-                  if (String(data.tool || "") === "create_note") {
-                    setTimelineToolStatus("Drafting note (writing content)…")
-                  }
+                flushThinkingBufNow()
+                flushAnswerTokensNow()
+                flushLastMessageToThinking(sid)
+                startTimelineTool({
+                  tool: String(data.tool || ""),
+                  raw_query: String(data.raw_query || data.query || ""),
+                  source_type: data.source_type ? String(data.source_type) : undefined,
+                }, sid)
+                if (data.tool === "create_note") {
+                  setTimelineToolStatus("Drafting note (writing content)…", sid)
                 }
                 break
 
               case "tool_step":
-                // Live progress: update tool block status from step events
-                if (active) setTimelineToolStatus(String(data.content || data.step || ""))
+                setTimelineToolStatus(String(data.content || data.step || ""), sid)
                 break
 
               case "thinking_summary":
-                if (active) setTimelineToolSummary(data as unknown as ThinkingSummary)
+                setTimelineToolSummary(data as unknown as ThinkingSummary, sid)
                 break
 
-              case "searching":
-                if (active) {
-                  const q = String(data.query || "")
-                  setTimelineToolStatus(q ? `Searching: ${q}` : "Searching…")
-                }
+              case "searching": {
+                const q = String(data.query || "")
+                setTimelineToolStatus(q ? `Searching: ${q}` : "Searching…", sid)
                 break
+              }
 
               case "citations":
+                _applyArtifacts(sid, active, data)
+                break
+
+              case "file_output":
                 _applyArtifacts(sid, active, data)
                 break
 
@@ -313,7 +311,7 @@ export function useStreamChat() {
                   status: String(data.status || "done"),
                   content: data.content,
                 })
-                if (active) {
+                {
                   const st = String(data.status || "done")
                   const mapped =
                     st === "error"
@@ -333,7 +331,7 @@ export function useStreamChat() {
                     content:
                       typeof data.content === "string" ? data.content : undefined,
                     tool: data.tool ? String(data.tool) : undefined,
-                  })
+                  }, sid)
                 }
                 break
 
@@ -346,6 +344,7 @@ export function useStreamChat() {
                     query
                       ? `Waiting for web search confirmation: ${query}`
                       : "Waiting for web search confirmation…",
+                    sid,
                   )
                 }
                 if (!confirmId) {
@@ -370,8 +369,8 @@ export function useStreamChat() {
                     console.error("[Chat] web-search-confirm retry failed:", err2)
                   }
                 }
-                if (active && !approved) {
-                  finishTimelineTool({ status: "declined", source_type: "web" })
+                if (!approved && _ownsStream(sid, controller)) {
+                  finishTimelineTool({ status: "declined", source_type: "web" }, sid)
                 }
                 break
               }
@@ -385,6 +384,7 @@ export function useStreamChat() {
                     title
                       ? `Waiting to delete to-do: ${title}`
                       : "Waiting to confirm to-do delete…",
+                    sid,
                   )
                 }
                 if (!confirmId) {
@@ -413,8 +413,8 @@ export function useStreamChat() {
                     console.error("[Chat] todo-delete-confirm retry failed:", err2)
                   }
                 }
-                if (active && !approved) {
-                  finishTimelineTool({ status: "declined" })
+                if (!approved && _ownsStream(sid, controller)) {
+                  finishTimelineTool({ status: "declined" }, sid)
                 }
                 break
               }
@@ -430,6 +430,7 @@ export function useStreamChat() {
                     title
                       ? `Waiting to create note: ${title}`
                       : "Waiting to confirm note creation…",
+                    sid,
                   )
                 }
                 if (!confirmId) {
@@ -461,8 +462,8 @@ export function useStreamChat() {
                     console.error("[Chat] note-create-confirm retry failed:", err2)
                   }
                 }
-                if (active && !approved) {
-                  finishTimelineTool({ status: "declined" })
+                if (!approved && _ownsStream(sid, controller)) {
+                  finishTimelineTool({ status: "declined" }, sid)
                 }
                 break
               }
@@ -562,7 +563,7 @@ export function useStreamChat() {
     }
   }
 
-  const sendMessage = async (content: string, attachments: ChatAttachment[] = []) => {
+  const sendMessage = async (content: string, attachments: ChatAttachment[] = [], skills?: ChatTurn["skills"]) => {
     const before = useAppStore.getState()
     const sid = before.sessionId && before.sessionHydratedId === before.sessionId
       ? before.sessionId
@@ -576,10 +577,11 @@ export function useStreamChat() {
     if (!content.trim() && !files.length && !comments.length) return false
     // Snapshot the user's choices now. Another conversation can be active when this turn runs.
     const turn: ChatTurn = {
-      id: newId(), content, attachments: files, comments,
+      id: newId(), content, attachments: files, comments, skills,
       config: {
         thinking: state.thinking, web_search: state.webSearch,
         collections: [...state.selectedCollections], provider_id: state.activeProvider, model: state.activeModel,
+        agent_id: state.activeAgentId,
       },
     }
     state.setChatQueue(sid, queue => ({

@@ -9,8 +9,11 @@ import { useT } from "@/i18n/use-t"
 
 const RawFileViewer = lazy(() => import("@/components/file-mgmt/raw-file-viewer").then((module) => ({ default: module.RawFileViewer })))
 
-export function ChatAttachmentPreview({ attachment, triggerRef, onClose, initialPage }: {
-  attachment: ChatAttachment
+export function ChatAttachmentPreview({ attachment, triggerRef, onClose, initialPage,
+  sourceLoader = getChatAttachmentSource, previewLoader = getChatAttachmentPreview }: {
+  attachment: Pick<ChatAttachment, "id" | "session_id" | "filename" | "size" | "generated">
+  sourceLoader?: typeof getChatAttachmentSource
+  previewLoader?: typeof getChatAttachmentPreview
   triggerRef: RefObject<HTMLButtonElement | null>
   onClose: () => void
   initialPage?: number
@@ -22,7 +25,8 @@ export function ChatAttachmentPreview({ attachment, triggerRef, onClose, initial
   const [attempt, setAttempt] = useState(0)
   const [downloading, setDownloading] = useState(false)
   const image = isChatAttachmentImage(attachment.filename)
-  const presentation = /\.pptx?$/i.test(attachment.filename)
+  const generated = !!attachment.generated
+  const officePreview = /\.pptx?$/i.test(attachment.filename) || (generated && /\.xlsx$/i.test(attachment.filename))
 
   useEffect(() => {
     if (!open) return
@@ -30,22 +34,23 @@ export function ChatAttachmentPreview({ attachment, triggerRef, onClose, initial
     let objectUrl: string | undefined
     setResource(null)
     setFailed(false)
-    const load = image || presentation ? getChatAttachmentPreview : getChatAttachmentSource
+    const load = (image && !generated) || officePreview ? previewLoader : sourceLoader
     void load(attachment.session_id, attachment.id).then((blob) => {
       if (cancelled) return
       objectUrl = URL.createObjectURL(blob)
-      const converted = presentation && blob.type === "application/pdf"
+      const converted = officePreview && blob.type === "application/pdf"
       setResource({ url: objectUrl, original: image || converted ? null : blob,
-        filename: converted ? attachment.filename.replace(/\.pptx?$/i, ".pdf") : attachment.filename })
+        filename: converted ? attachment.filename.replace(/\.(pptx?|xlsx)$/i, ".pdf") : attachment.filename })
     }).catch(() => { if (!cancelled) setFailed(true) })
     return () => { cancelled = true; if (objectUrl) URL.revokeObjectURL(objectUrl) }
-  }, [attachment.session_id, attachment.id, attachment.filename, image, presentation, attempt, open])
+  }, [attachment.session_id, attachment.id, attachment.filename, attachment.generated, image, officePreview,
+    attempt, open, sourceLoader, previewLoader])
 
   const download = async () => {
     if (downloading) return
     setDownloading(true)
     try {
-      const blob = resource?.original ?? await getChatAttachmentSource(attachment.session_id, attachment.id)
+      const blob = resource?.original ?? await sourceLoader(attachment.session_id, attachment.id)
       const url = URL.createObjectURL(blob)
       try {
         const link = document.createElement("a")

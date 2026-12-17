@@ -144,3 +144,27 @@ export * from "./hot-words"
 export * from "./identity"
 export * from "#edition/management-api"
 export * from "./pairing"
+
+export * from "./agent-workspace"
+
+export type DashScopeASRMode = "file" | "realtime"
+
+export interface DashScopeASRCatalog {
+  status: "online" | "builtin" | "denied" | "offline"
+  models: {
+    id: string
+    listed: boolean
+    max_language_hints: number
+    instant_words: boolean
+    supports_keep_dialect: boolean
+  }[]
+}
+
+export const getDashScopeASRModels = (
+  mode: DashScopeASRMode, providerId: string | undefined, apiKey: string, signal: AbortSignal,
+) => request<DashScopeASRCatalog>("/transcription/dashscope-models", {
+  method: "POST",
+  body: JSON.stringify({ mode, provider_id: providerId, api_key: apiKey }),
+  signal,
+  silent: true,
+})

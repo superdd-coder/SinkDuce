@@ -4,6 +4,18 @@ Kept newest-first. CI extracts the section matching the release tag into
 `latest.json → notes` (shown in the desktop update dialog), so headings must
 stay in the exact `## vX.Y.Z` form.
 
+## v1.7.7
+
+- 在模型选择器中切换自定义 Agent，配置指令、技能、功能和共享范围，保存前可在预览区试用。
+- 支持导入技能文件夹、拖动分组和批量开关。在聊天框输入 / 可选择当前模型或 Agent 可用的技能。
+- 在聊天中生成和预览 Word、Excel 与 PowerPoint 文件。已发布的文件保留在对话中。运行 Python 脚本需单独部署隔离分析工作区。
+- 改进长任务期间的聊天恢复、文件交付和引用显示。更新百炼语音转录模型选择和实时翻译。
+
+- Choose a custom agent from the model picker. Set its instructions, skills, features and sharing permissions, then try it in preview before saving.
+- Import skill folders, drag skills into groups and toggle a group at once. Type / in chat to choose a skill available to the current model or agent.
+- Create and preview Word, Excel and PowerPoint files in chat. Published files stay with the conversation. Running Python scripts requires a separately configured analysis workspace.
+- Improved chat recovery during long tasks, file delivery and citations. Updated DashScope transcription model selection and live translation.
+
 ## v1.7.6
 
 - 为当前设备选择界面配色，或自定义色调。

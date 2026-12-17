@@ -37,6 +37,11 @@ def _attachment(sid, aid):
         a = None
     if a is None:
         raise HTTPException(404, "Attachment not found")
+    from src.chat_outputs.service import output_sources
+    try:
+        output_sources(a)
+    except PermissionError as exc:
+        raise HTTPException(404, "Attachment not found") from exc
     return store, a
 
 
@@ -143,7 +148,14 @@ async def upload_attachment(session_id: str, background: BackgroundTasks, reques
 @router.get("/sessions/{session_id}/attachments", response_model=list[Attachment])
 def list_attachments(session_id: str):
     store = _session(session_id)
-    rows = store.list(session_id)
+    from src.chat_outputs.service import output_sources
+    rows = []
+    for file in store.list(session_id):
+        try:
+            output_sources(file)
+        except PermissionError:
+            continue
+        rows.append(file)
     for a in rows:
         if a.status == "processing" and not store.resources.active(session_id, a.id):
             a.status = "failed"
@@ -198,13 +210,16 @@ def preview_attachment(session_id: str, attachment_id: str):
         raise HTTPException(404, "Image preview not available")
     source = store.source_path(session_id, attachment_id)
     headers = UPLOAD_HEADERS
-    if source.suffix.lower() in {".ppt", ".pptx"}:
+    if source.suffix.lower() in {".ppt", ".pptx"} or (a.generated and source.suffix.lower() == ".xlsx"):
         converted = source.parent / "pages.pdf"
         if converted.is_file():
             return FileResponse(converted, filename=Path(a.filename).stem + ".pdf",
                                 media_type="application/pdf", content_disposition_type="inline", headers=headers)
-        mime = ("application/vnd.ms-powerpoint" if source.suffix.lower() == ".ppt" else
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        mime = {
+            ".ppt": "application/vnd.ms-powerpoint",
+            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }[source.suffix.lower()]
         return FileResponse(source, filename=a.filename, media_type=mime,
                             content_disposition_type="inline", headers=headers)
     if not a.image_count:

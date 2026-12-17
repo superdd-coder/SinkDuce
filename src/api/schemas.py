@@ -5,6 +5,12 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class DashScopeModelsRequest(BaseModel):
+    mode: Literal["file", "realtime"]
+    provider_id: str | None = None
+    api_key: str | None = None
+
+
 class DesktopAudioSettingsRequest(BaseModel):
     target: Literal["microphone", "screen_recording"]
 

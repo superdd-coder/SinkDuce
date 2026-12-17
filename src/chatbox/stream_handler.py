@@ -42,6 +42,7 @@ class ChatStreamHandler:
         answer_parts: list[str] = []
         note_changes: list[dict] = []
         report_changes: list[dict] = []
+        file_changes: list[dict] = []
         citations: list[dict] = []
         search_metadata = {}
         qa_projects: set[str] = set()
@@ -52,14 +53,15 @@ class ChatStreamHandler:
         sources = ChatSources(collections=set(collections or []))
         stream_allowed = device_stream_guard(get_actor(), sources.require_current)
         saw_done = False
-        try:
-            async for event in self._agent.chat_stream(
+        stream = self._agent.chat_stream(
                 session_id, user_message, thinking=thinking, collections=collections,
                 mode=mode, provider_id=provider_id, model=model,
                 web_search_enabled=web_search_enabled,
                 **({"attachment_ids": attachment_ids} if attachment_ids else {}),
                 **({"report_reviews": report_reviews} if report_reviews else {}),
-            ):
+        )
+        try:
+            async for event in stream:
                 event_type = event.get("type", "unknown")
                 if event_type == "_source_access":
                     sources.include(event)
@@ -76,6 +78,9 @@ class ChatStreamHandler:
                 if "embedding_searches" in event or "skipped_collections" in event:
                     # Search events carry the cumulative snapshot for the turn.
                     search_metadata = {k: event[k] for k in ("embedding_searches", "skipped_collections") if k in event}
+                if event.get("file_changes"):
+                    from src.chat_outputs.service import merge_file_changes
+                    merge_file_changes(file_changes, event["file_changes"])
                 if event.get("report_changes"):
                     from src.reports.tools import merge_report_changes
                     merge_report_changes(report_changes, event["report_changes"])
@@ -112,6 +117,7 @@ class ChatStreamHandler:
             )
             yield f"event: error\ndata: {error_event}\n\n"
         finally:
+            await stream.aclose()
             # Client gone mid-turn (refresh / stop / crash): the agent's own
             # persist only runs right before ``done``, so without this the
             # already-generated text would be lost. GeneratorExit is a
@@ -124,6 +130,7 @@ class ChatStreamHandler:
                         **({"note_changes": note_changes} if note_changes else {}),
                         **({"citations": citations} if citations else {}),
                         **({"report_changes": report_changes} if report_changes else {}),
+                        **({"file_changes": file_changes} if file_changes else {}),
                         **sources.metadata(),
                         **search_metadata,
                         **({"qa_projects": sorted(qa_projects)} if qa_projects else {}),

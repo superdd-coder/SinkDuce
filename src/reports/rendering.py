@@ -426,7 +426,7 @@ def render_docx(report, *, source_images=None, image_resolver=None):
     for node in body.contents:
         block(node)
     orient(False)
-    if citations or report.get('document_kind') != 'meeting':
+    if citations:
         document.add_heading("来源与依据 / Sources", 1)
     for n, evidence in enumerate(citations, 1):
         excerpt = source_tree(evidence, source_images, assets)

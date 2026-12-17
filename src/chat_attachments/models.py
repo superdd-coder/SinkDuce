@@ -19,6 +19,7 @@ class Attachment(BaseModel):
     description_model: str = ""
     bound: bool = False
     created_at: str
+    generated: dict | None = None
 
 
 MAX_ATTACHMENTS = 10

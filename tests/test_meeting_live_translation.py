@@ -239,6 +239,10 @@ class _FakeConversation:
     def update_session(self, **kwargs):
         self.update_kwargs = kwargs
 
+    def send_raw(self, data):
+        self.raw = json.loads(data)
+        self.callback.on_event({"type": "session.updated", "session": {"model": self.model}})
+
     def append_audio(self, audio_b64):
         self.appended.append(audio_b64)
 
@@ -249,7 +253,7 @@ class _FakeConversation:
         self.closed = True
 
 
-def _make_adapter(monkeypatch) -> tuple:
+def _make_adapter(monkeypatch, model=None) -> tuple:
     import src.meeting.transcription.dashscope_livetranslate_realtime as mod
     from src.config import TranscriptionProviderConfig
 
@@ -259,6 +263,7 @@ def _make_adapter(monkeypatch) -> tuple:
     monkeypatch.setattr(mod, "TranslationParams", _FakeTranslationParams, raising=False)
     cfg = TranscriptionProviderConfig(
         id="lt-test",
+        model=model,
         name="LT",
         adapter="dashscope_livetranslate_realtime",
         api_key="sk-test",
@@ -277,8 +282,8 @@ def test_livetranslate_adapter_registered():
 def test_adapter_start_wires_session_and_events(monkeypatch):
     import asyncio
 
-    adapter, mod = _make_adapter(monkeypatch)
-    assert mod._DEFAULT_LIVE_TRANSLATE_MODEL in str(adapter._model) or adapter._model
+    adapter, mod = _make_adapter(monkeypatch, "qwen3.5-livetranslate-flash-realtime")
+    assert adapter._model == "qwen3.5-livetranslate-flash-realtime"
 
     out = _Collector()
     asyncio.run(
@@ -330,10 +335,10 @@ def test_adapter_send_frame_and_stop(monkeypatch):
     assert adapter._conversation is None
 
 
-def test_adapter_default_model_is_qwen35():
+def test_adapter_default_model_is_qwen38():
     import src.meeting.transcription.dashscope_livetranslate_realtime as mod
 
-    assert "qwen3.5-livetranslate" in mod._DEFAULT_LIVE_TRANSLATE_MODEL
+    assert mod._DEFAULT_LIVE_TRANSLATE_MODEL == "qwen3.8-livetranslate-flash-realtime"
 
 
 # ════════════════════════ 4. ABC signature ════════════════════════
@@ -441,7 +446,7 @@ def test_service_translation_provider_cache_drops_on_model_change(monkeypatch):
     )
     svc = _svc()
     p1 = svc.get_realtime_translation_provider()
-    assert p1._model == "qwen3.5-livetranslate-flash-realtime"
+    assert p1._model == "qwen3.8-livetranslate-flash-realtime"
 
     holder["cfg"] = TranscriptionProviderConfig(
         id="lt-stale",
@@ -667,3 +672,96 @@ def test_active_provider_info_reports_translation_support(monkeypatch):
     fake_cfg.transcription.realtime_providers = [local]
     resp = local_owner_client(app).get("/api/transcription/active-provider-info")
     assert resp.json()["realtime"]["supports_realtime_translation"] is False
+
+
+@pytest.mark.asyncio
+async def test_qwen38_uses_native_text_only_translation(monkeypatch):
+    adapter, _ = _make_adapter(monkeypatch, "qwen3.8-livetranslate-flash-realtime")
+    await adapter.start(_Collector(), language_hints=["en"], translation_target="fr")
+    conv = adapter._conversation
+    assert conv.model == "qwen3.8-livetranslate-flash-realtime"
+    assert conv.update_kwargs is None
+    assert conv.raw["type"] == "session.update"
+    assert conv.raw["session"] == {"output_modalities": ["text"], "translation": {"language": "fr"}}
+    await adapter.stop()
+    assert conv.ended and conv.closed
+
+
+@pytest.mark.asyncio
+async def test_qwen38_rejected_settings_do_not_report_ready(monkeypatch):
+    adapter, _ = _make_adapter(monkeypatch)
+    sessions = []
+
+    def reject(self, data):
+        sessions.append(self)
+        self.callback.on_event({"type": "error", "error": {"code": "InvalidParameter"}})
+
+    monkeypatch.setattr(_FakeConversation, "send_raw", reject)
+    with pytest.raises(RuntimeError, match="InvalidParameter"):
+        await adapter.start(_Collector())
+    assert sessions[0].closed and adapter._conversation is None
+
+
+def test_qwen38_partial_deltas_and_overlapping_speakers():
+    reducer, out = _reducer()
+    for key, speaker, start in (("a", 0, 1000), ("b", 1, 1700)):
+        _feed(reducer,
+              {"type": "input_audio_buffer.speech_started", "audio_start_ms": start,
+               "item_id": key, "speaker_id": speaker},
+              {"type": "conversation.item.created", "previous_item_id": key, "item": {"id": key+"-out"}})
+    for key, text in (("a", "Go"), ("b", "Stop"), ("a", " ahead")):
+        reducer.handle({"type": "conversation.item.input_audio_transcription.delta", "item_id": key, "delta": text})
+    segment, final, key = out.last()
+    assert (segment.text, final, key) == ("Go ahead", False, "a")
+    _feed(reducer,
+          {"type": "response.text.delta", "item_id": "a-out", "delta": "Allez"},
+          {"type": "response.text.delta", "item_id": "a-out", "delta": "-y"})
+    assert out.last()[0].translation == "Allez-y"
+    _feed(reducer,
+          {"type": "input_audio_buffer.speech_stopped", "item_id": "a", "audio_end_ms": 2200},
+          {"type": "input_audio_buffer.speech_stopped", "item_id": "b", "audio_end_ms": 3200},
+          {"type": "response.text.done", "item_id": "a-out", "text": "Allez-y."},
+          {"type": "conversation.item.input_audio_transcription.completed", "item_id": "a", "transcript": "Go ahead."},
+          {"type": "conversation.item.input_audio_transcription.completed", "item_id": "b", "transcript": "Stop."},
+          {"type": "response.text.done", "item_id": "b-out", "text": "Arrêtez."},
+          {"type": "response.text.done", "item_id": "b-out", "text": "Arrêtez."})
+    assert [(k, s.speaker_id, s.start, s.end, s.text, s.translation) for s, f, k in out.events if f] == [
+        ("a", "0", 1.0, 2.2, "Go ahead.", "Allez-y."),
+        ("b", "1", 1.7, 3.2, "Stop.", "Arrêtez."),
+    ]
+
+
+def test_ws_translation_flush_ack_follows_last_caption(monkeypatch, tmp_path):
+    import threading
+    from fastapi import WebSocket
+    from tests.http_client import local_owner_client
+    from src.main import app
+
+    ack = threading.Event()
+    send = WebSocket.send_json
+
+    async def observe(self, payload):
+        await send(self, payload)
+        if payload.get("type") == "translation_flushed":
+            ack.set()
+
+    monkeypatch.setattr(WebSocket, "send_json", observe)
+
+    class LastCaption(_FakeTranslateProvider):
+        async def start(self, on_segment, **kwargs):
+            self.emit = on_segment
+
+        async def stop(self):
+            self.emit(SimpleNamespace(start=0, end=1, text="Ready", translation="Prêt", speaker_id="1"),
+                      True, "last")
+
+    meeting = _ws_setup(monkeypatch, tmp_path, LastCaption())
+    client = local_owner_client(app)
+    url = f"/api/meetings/{meeting.id}/realtime-transcribe?translation_target=fr"
+    with client.websocket_connect(str(client.base_url.copy_with(scheme="ws").join(url))) as ws:
+        assert ws.receive_json()["type"] == "provider"
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"action": "stop"})
+        assert ws.receive_json()["translation"] == "Prêt"
+        assert ack.wait(3)
+        assert ws.receive_json()["type"] == "translation_flushed"

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,7 @@ _SPK_RE = re.compile(r"\[spk:[^\]]*\]", re.I)
 
 _FILLERS = frozenset({"嗯", "对", "哦", "啊", "唔", "呃", "嗯嗯", "好", "ok", "OK", "okay"})
 _LOCATOR_MAX_TOKENS = 48
+_INDEX_RETRY_DELAYS = (300, 900, 3600)
 TOP_PACKS_PER_MEETING = 5
 # Shown between two non-adjacent hit windows. Not a page of unread transcript.
 HIT_GAP_NOTE = (
@@ -783,6 +787,57 @@ def locate_packs(
     )
 
 
+def _locate_for_index(packs, *, transcript, llm, cache_path, allow_uncached):
+    """Reuse the durable, best-effort locator pass independently of vector writes."""
+    if cache_path is None:
+        if allow_uncached:
+            locate_packs(packs, transcript=transcript, llm=llm)
+        return
+
+    from src.atomic_io import file_lock, write_text_atomic
+    from src.prompts import MEETING_BLUEPRINT_SYSTEM, MEETING_TRANSCRIPT_LOCATOR_PROMPT
+
+    identity = [
+        _LOCATOR_MAX_TOKENS, MEETING_BLUEPRINT_SYSTEM, MEETING_TRANSCRIPT_LOCATOR_PROMPT,
+        type(llm).__module__, type(llm).__qualname__,
+        str(getattr(llm, "_model", "")), str(getattr(llm, "_base_url", "")),
+        transcript, [_pack_card(pack, 0) for pack in packs],
+    ]
+    fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
+    with file_lock(cache_path):
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            cached = None
+        if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint:
+            contexts = cached.get("contexts")
+            if isinstance(contexts, list) and len(contexts) == len(packs) and all(isinstance(item, str) for item in contexts):
+                apply_locator_batch(packs, dict(enumerate(contexts)))
+                logger.info("[TX_INDEX] reused cached locators for %d packs", len(packs))
+                return
+        if not allow_uncached:
+            logger.info("[TX_INDEX] retrying vector index without a new locator request")
+            return
+        locate_packs(packs, transcript=transcript, llm=llm)
+        payload = {"fingerprint": fingerprint, "contexts": [str(pack.get("context") or "") for pack in packs]}
+        write_text_atomic(cache_path, json.dumps(payload, ensure_ascii=False), mode=0o600)
+
+
+def _retry_deadline(failures: int, error: Exception) -> float:
+    if failures > len(_INDEX_RETRY_DELAYS):
+        return 0
+    code = getattr(error, "status_code", None)
+    if isinstance(code, int) and 400 <= code < 500 and code not in {408, 409, 425, 429}:
+        return 0
+    delay = _INDEX_RETRY_DELAYS[failures - 1]
+    if code == 429:
+        headers = getattr(getattr(error, "response", None), "headers", {})
+        value = headers.get("Retry-After", "") if headers is not None else ""
+        if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 9:
+            delay = max(delay, int(value))
+    return time.time() + delay
+
+
 def _point_id(meeting_id: str, pack_index: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"sinkduce-tx:{meeting_id}:{pack_index}"))
 
@@ -798,6 +853,8 @@ def index_meeting_transcripts(
     llm=None,
     sparse_encoder=None,
     collection: str = TRANSCRIPT_COLLECTION,
+    locator_cache_path: Path | None = None,
+    allow_uncached_locator: bool = True,
 ) -> int:
     """Replace this meeting's packs in Qdrant. Returns pack count."""
     dim = int(getattr(embedding, "dimensions", 0) or 0)
@@ -844,7 +901,8 @@ def index_meeting_transcripts(
         )
     if llm and transcript:
         try:
-            locate_packs(packs, transcript=transcript, llm=llm)
+            _locate_for_index(packs, transcript=transcript, llm=llm, cache_path=locator_cache_path,
+                              allow_uncached=allow_uncached_locator)
         except Exception:
             logger.warning("[TX_INDEX] locator batches failed meeting=%s", meeting_id, exc_info=True)
     else:
@@ -1177,6 +1235,10 @@ def index_from_store(meeting_id: str) -> int:
             collection=collection,
             llm=llm,
             sparse_encoder=SparseEncoder(),
+            locator_cache_path=store.transcript_locator_cache_path(meeting_id),
+            # Older failed jobs have no checkpoint. Restore retrieval first
+            # rather than asking for paid locators again on an automatic retry.
+            allow_uncached_locator=not meeting.transcript_retry_after,
         )
         latest = store.get_meeting(meeting_id)
         if not latest or latest.archived or latest.transcript_index_status != "building" or sentences != load_sentences_for_meeting(meeting_id):
@@ -1189,7 +1251,7 @@ def index_from_store(meeting_id: str) -> int:
         if old_collection and old_collection != collection and old and old.resolve(live):
             services.db.delete_by_filter(collection, "meeting_id", meeting_id)
             store.update_meeting(meeting_id, transcript_index_status="ready", transcript_index_error="",
-                                 transcript_retry_after=0)
+                                 transcript_retry_after=0, transcript_index_failures=0)
             return n
         if not binding.resolve(live):
             if collection != old_collection:
@@ -1200,6 +1262,7 @@ def index_from_store(meeting_id: str) -> int:
             transcript_embedding=binding,
             transcript_index_collection=collection,
             transcript_retry_after=0,
+            transcript_index_failures=0,
             transcript_index_status="ready" if n else "failed",
             transcript_index_error="" if n else "no packs",
         )
@@ -1219,12 +1282,21 @@ def index_from_store(meeting_id: str) -> int:
     except Exception as exc:
         logger.exception("transcript index failed meeting=%s", meeting_id)
         try:
-            store.update_meeting(
-                meeting_id,
-                transcript_index_status="waiting_model" if old_collection and old and not old.resolve([provider]) else "failed",
-                transcript_index_error=str(exc)[:500],
-                transcript_retry_after=time.time() + 300,
-            )
+            latest = store.get_meeting(meeting_id)
+            if latest and not latest.archived and latest.transcript_index_status == "building":
+                failures = latest.transcript_index_failures + 1
+                retry_after = _retry_deadline(failures, exc)
+                store.update_meeting(
+                    meeting_id,
+                    transcript_index_status=(
+                        "waiting_model" if retry_after and old_collection and old and not old.resolve([provider]) else "failed"
+                    ),
+                    transcript_index_error=str(exc)[:500],
+                    transcript_retry_after=retry_after,
+                    transcript_index_failures=failures,
+                )
+                if not retry_after:
+                    logger.info("[TX_INDEX] automatic retries paused after %d failed attempts", failures)
         except Exception:
             pass
         raise
